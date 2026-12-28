@@ -16,7 +16,7 @@ pub fn case(): Case {
 
 impl Case {
     fn fail(&mut self, message: String) {
-        print("    FAIL: %s\n", message);
+        print("    FAIL: {}\n", message);
         self.failures = self.failures + 1;
     }
 
@@ -28,23 +28,23 @@ impl Case {
 
     pub fn expect_i32(&mut self, actual: i32, expected: i32, label: String) {
         if (actual != expected) {
-            print("    FAIL: %s 期望 %d，实际 %d\n", label, expected, actual);
+            print("    FAIL: {} 期望 {}，实际 {}\n", label, expected, actual);
             self.failures = self.failures + 1;
         }
     }
 
     pub fn expect_string(&mut self, actual: String, expected: String, label: String) {
         if (actual != expected) {
-            print("    FAIL: %s 不匹配\n", label);
-            print("      期望: <%s>\n", expected);
-            print("      实际: <%s>\n", actual);
+            print("    FAIL: {} 不匹配\n", label);
+            print("      期望: <{}>\n", expected);
+            print("      实际: <{}>\n", actual);
             self.failures = self.failures + 1;
         }
     }
 
     pub fn expect_contains(&mut self, actual: String, expected: String, label: String) {
         if (!actual.contains(expected)) {
-            print("    FAIL: %s 中找不到 <%s>，实际 <%s>\n", label, expected, actual);
+            print("    FAIL: {} 中找不到 <{}>，实际 <{}>\n", label, expected, actual);
             self.failures = self.failures + 1;
         }
     }

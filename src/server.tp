@@ -22,26 +22,32 @@ import router.Router;
 // 这一轮 —— 一个连接建不起来不该把整个服务带走。
 pub fn serve(host: String, port: u16, app: Router, keep_alive: bool): i32 {
     let listening: Result<Socket, String> = net.listen_on(host, port, 64);
-    if (is_err(listening)) {
-        io.eprintf("http: cannot listen on %s:%d: %s\n",
-                   host, port as i32, http.error_text(listening));
-        return 1;
-    }
-    let server: Socket = unwrap(listening);
-    let actual: u16 = net.local_port(server);
-    // 日志一律走 stderr：stdout 是块缓冲的，重定向到文件或管道时要等缓冲区满才看得到，
-    // 服务跑起来半天没输出会让人以为卡死了。stderr 按 C 标准默认不带全缓冲。
-    io.eprintf("listening on http://%s:%d/  (%llu routes, keep-alive=%d, Ctrl-C to stop)\n",
-               host, actual as i32, app.count(), keep_alive);
+    match (listening) {
+        Result.Ok(socket) => {
+            let server: Socket = socket;
+            let actual: u16 = net.local_port(&server);
+            // 日志一律走 stderr：stdout 是块缓冲的，重定向到文件或管道时要等缓冲区满才看得到，
+            // 服务跑起来半天没输出会让人以为卡死了。stderr 按 C 标准默认不带全缓冲。
+            io.eprintf("listening on http://%s:%d/  (%llu routes, keep-alive=%d, Ctrl-C to stop)\n",
+                       host, actual as i32, app.count(), keep_alive);
 
-    while (true) {
-        let accepted: Result<Socket, String> = net.accept_from(server);
-        if (is_err(accepted)) {
-            io.eprintf("http: accept failed: %s\n", http.error_text(accepted));
-            continue;
+            while (true) {
+                let accepted: Result<Socket, String> = net.accept_from(&server);
+                match (accepted) {
+                    Result.Ok(client) => {
+                        handle(client, &app, keep_alive);
+                    }
+                    Result.Err(reason) => {
+                        io.eprintf("http: accept failed: %s\n", reason);
+                    }
+                }
+            }
         }
-        let client: Socket = unwrap(accepted);
-        handle(client, &app, keep_alive);
+        Result.Err(reason) => {
+            io.eprintf("http: cannot listen on %s:%d: %s\n",
+                       host, port as i32, reason);
+            return 1;
+        }
     }
     return 0;
 }

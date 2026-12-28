@@ -71,7 +71,7 @@ pub enum ReadOutcome {
 impl Request {
     // 按名字取头，大小写不敏感；没有返回空串。
     pub fn header(&self, name: String): String {
-        let headers: Vec<Header> = self.headers;
+        let headers: &Vec<Header> = &self.headers;
         for (let i: uint = 0; i < headers.len(); i = i + 1) {
             let header: Header = headers.get(i);
             if (text.equals_ignore_case(header.name, name)) {
@@ -83,7 +83,7 @@ impl Request {
 
     // 按名字取路由参数（`/users/:id` 里的 id）；没有返回空串。
     pub fn param(&self, name: String): String {
-        let params: Vec<Header> = self.params;
+        let params: &Vec<Header> = &self.params;
         for (let i: uint = 0; i < params.len(); i = i + 1) {
             let param: Header = params.get(i);
             if (param.name == name) {
@@ -184,7 +184,7 @@ pub fn error_text<T>(value: Result<T, String>): String {
 impl Response {
     // 按名字取头（大小写不敏感）。用例要断言 405 的 Allow 头时就靠它。
     pub fn header(&self, name: String): String {
-        let headers: Vec<Header> = self.headers;
+        let headers: &Vec<Header> = &self.headers;
         for (let i: uint = 0; i < headers.len(); i = i + 1) {
             let header: Header = headers.get(i);
             if (text.equals_ignore_case(header.name, name)) {
@@ -194,14 +194,9 @@ impl Response {
         return "";
     }
 
-    // 加一条响应头。
-    //
-    // Vec 是值语义，直接 `self.headers.push(x)` 改的是副本的 len（缓冲区倒是共享的），
-    // 所以必须「取出来、改、写回去」。
+    // 加一条响应头：Vec 的 push 收 `&mut Vec`，直接原地追加即可。
     pub fn set_header(&mut self, name: String, value: String) {
-        let headers: Vec<Header> = self.headers;
-        headers.push(Header { name: name, value: value });
-        self.headers = headers;
+        vec.push(&mut self.headers, Header { name: name, value: value });
     }
 
     // 把「状态码 + Content-Type + body」一次性写进自己。
@@ -239,7 +234,7 @@ impl Response {
         builder.append(status_text(self.status));
         builder.append("\r\n");
 
-        let headers: Vec<Header> = self.headers;
+        let headers: &Vec<Header> = &self.headers;
         for (let i: uint = 0; i < headers.len(); i = i + 1) {
             let header: Header = headers.get(i);
             builder.append(header.name);
@@ -346,7 +341,7 @@ pub fn connect(socket: Socket): Connection {
 }
 
 // 读一块数据。Ok("") 表示对端正常关闭，Err 表示读失败。
-fn read_chunk(socket: Socket): Result<String, String> {
+fn read_chunk(socket: &Socket): Result<String, String> {
     let buffer: [u8; 4096] = [0; 4096];
     let count: i64 = net.receive(socket, &buffer[0], 4096);
     if (count < 0) {
@@ -376,7 +371,7 @@ impl Connection {
             if (self.pending.len() > MAX_HEADER_BYTES) {
                 return ReadOutcome.Failed("request header is larger than 16 KiB");
             }
-            let chunk: Result<String, String> = read_chunk(self.socket);
+            let chunk: Result<String, String> = read_chunk(&self.socket);
             if (is_err(chunk)) {
                 return ReadOutcome.Failed(error_text(chunk));
             }
@@ -394,10 +389,15 @@ impl Connection {
 
         // 2. 解析请求行和头部。
         let parsed: Result<Request, String> = parse_head(self.pending.slice(0, head_end as uint));
-        if (is_err(parsed)) {
-            return ReadOutcome.Failed(error_text(parsed));
+        let request: Request = empty_request();
+        match (parsed) {
+            Result.Ok(inner) => {
+                request = inner;
+            }
+            Result.Err(reason) => {
+                return ReadOutcome.Failed(reason);
+            }
         }
-        let request: Request = unwrap_or(parsed, empty_request());
 
         // 3. 按 Content-Length 把 body 收齐。head_end 之后 4 字节是空行。
         let head_length: uint = head_end as uint + 4;
@@ -407,7 +407,7 @@ impl Connection {
         }
         let total: uint = head_length + wanted as uint;
         while (self.pending.len() < total) {
-            let chunk: Result<String, String> = read_chunk(self.socket);
+            let chunk: Result<String, String> = read_chunk(&self.socket);
             if (is_err(chunk)) {
                 return ReadOutcome.Failed(error_text(chunk));
             }
@@ -430,7 +430,7 @@ impl Connection {
         let total: uint = payload.len();
         let sent: i64 = 0;
         while (sent < total as i64) {
-            let count: i64 = net.send_text(self.socket, payload.slice(sent as uint, total));
+            let count: i64 = net.send_text(&self.socket, payload.slice(sent as uint, total));
             if (count <= 0) {
                 return -1;
             }
@@ -439,10 +439,9 @@ impl Connection {
         return 0;
     }
 
-    // 关掉连接。Socket 是值类型，close 的效果只走返回值，所以这里负责把副本也丢掉。
+    // 关掉连接：close_socket 原地把 fd 置成 -1，析构时也不会重复关闭。
     pub fn close(&mut self): i32 {
-        self.socket = net.close_socket(self.socket);
-        return 0;
+        return net.close_socket(&mut self.socket);
     }
 }
 

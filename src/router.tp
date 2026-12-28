@@ -45,9 +45,8 @@ impl Router {
     // 注册一条路由。method 传 "*" 表示任意方法。
     pub fn add(&mut self, method: String, pattern: String,
                handler: *fn(&Request, &mut Response)) {
-        let routes: Vec<Route> = self.routes;
-        routes.push(Route { method: method, pattern: pattern, handler: handler });
-        self.routes = routes;
+        vec.push(&mut self.routes,
+                 Route { method: method, pattern: pattern, handler: handler });
     }
 
     pub fn get(&mut self, pattern: String, handler: *fn(&Request, &mut Response)) {
@@ -68,8 +67,7 @@ impl Router {
 
     // 注册了多少条路由。
     pub fn count(&self): uint {
-        let routes: Vec<Route> = self.routes;
-        return routes.len();
+        return vec.len(&self.routes);
     }
 
     // 找出第一条匹配的路由并调用处理函数；都不匹配时写 404 / 405。
@@ -77,7 +75,7 @@ impl Router {
     // 405 只在「路径能匹配、方法不行」时给出，并带上 Allow 头 —— 这是 RFC 7231 的要求，
     // 也让调用方能一眼看出是拼错了方法还是拼错了路径。
     pub fn dispatch(&self, request: &mut Request, response: &mut Response) {
-        let routes: Vec<Route> = self.routes;
+        let routes: &Vec<Route> = &self.routes;
         let path_matched: bool = false;
         let allowed: Vec<String> = vec.new<String>();
 
@@ -98,18 +96,16 @@ impl Router {
             request.params = params;
             let handler: *fn(&Request, &mut Response) = route.handler;
             handler(request, response);
-            vec.free(allowed);
             return;
         }
 
         if (path_matched) {
-            let allow: String = join(allowed);
+            let allow: String = join(&allowed);
             response.set_header("Allow", allow);
             response.reply_plain(405, "405 Method Not Allowed\n");
         } else {
             response.reply_plain(404, "404 Not Found\n");
         }
-        vec.free(allowed);
     }
 }
 
@@ -141,7 +137,7 @@ pub fn match_path(pattern: String, path: String, params: &mut Vec<Header>): bool
     return matched;
 }
 
-fn join(values: Vec<String>): String {
+fn join(values: &Vec<String>): String {
     let builder: StringBuilder = sb.new();
     for (let i: uint = 0; i < values.len(); i = i + 1) {
         if (i > 0) {
