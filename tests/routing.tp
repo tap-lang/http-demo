@@ -24,6 +24,11 @@ fn other(request: &Request, response: &mut Response) {
     response.reply_plain(201, "other");
 }
 
+fn files(request: &Request, response: &mut Response) {
+    let path: String = request.param("path");
+    response.reply_plain(200, "file " + path);
+}
+
 fn parse(raw: String): Request {
     return unwrap(http.parse_head(raw));
 }
@@ -81,6 +86,45 @@ fn main(): i32 {
     let not_found: Response = http.new_response(200);
     app.dispatch(&mut missing, &mut not_found);
     c.expect_i32(not_found.status, 404, "路径不匹配 → 404");
+
+    // ---- 静态目录挂载：prefix 下的 GET 交给 handler，剩余路径进 param("path") ----
+    let files_app: Router = router.new();
+    files_app.get("/health", &other);
+    files_app.static("/public", &files);
+
+    let static_hit: Request = parse("GET /public/css/style.css HTTP/1.1\r\n\r\n");
+    let static_ok: Response = http.new_response(200);
+    files_app.dispatch(&mut static_hit, &mut static_ok);
+    c.expect_i32(static_ok.status, 200, "静态挂载命中");
+    c.expect_string(static_ok.body, "file css/style.css", "剩余路径进 param(path)");
+
+    let static_root: Request = parse("GET /public HTTP/1.1\r\n\r\n");
+    let static_root_ok: Response = http.new_response(200);
+    files_app.dispatch(&mut static_root, &mut static_root_ok);
+    c.expect_string(static_root_ok.body, "file ", "prefix 本身匹配，剩余为空串");
+
+    let static_post: Request = parse("POST /public/a.js HTTP/1.1\r\n\r\n");
+    let static_post_resp: Response = http.new_response(200);
+    files_app.dispatch(&mut static_post, &mut static_post_resp);
+    c.expect_i32(static_post_resp.status, 405, "静态挂载只收 GET → 405");
+    c.expect_string(static_post_resp.header("allow"), "GET", "静态挂载 405 带 Allow: GET");
+
+    let static_miss: Request = parse("GET /other/a.js HTTP/1.1\r\n\r\n");
+    let static_miss_resp: Response = http.new_response(200);
+    files_app.dispatch(&mut static_miss, &mut static_miss_resp);
+    c.expect_i32(static_miss_resp.status, 404, "前缀不匹配 → 404");
+
+    // "/publicity" 不能被 "/public" 前缀误伤（边界要按整段判断）
+    let static_boundary: Request = parse("GET /publicity/a.js HTTP/1.1\r\n\r\n");
+    let static_boundary_resp: Response = http.new_response(200);
+    files_app.dispatch(&mut static_boundary, &mut static_boundary_resp);
+    c.expect_i32(static_boundary_resp.status, 404, "前缀按整段匹配，/publicity 不命中");
+
+    // 普通路由优先于静态挂载
+    let static_normal: Request = parse("GET /health HTTP/1.1\r\n\r\n");
+    let static_normal_resp: Response = http.new_response(200);
+    files_app.dispatch(&mut static_normal, &mut static_normal_resp);
+    c.expect_i32(static_normal_resp.status, 201, "普通路由优先于静态挂载");
 
     return c.finish();
 }

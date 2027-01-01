@@ -1,0 +1,465 @@
+// auth：注册 / 登录 / 登出 / 当前用户。
+//
+// 接口（JSON in / JSON out）：
+//   POST /api/register  {"username":"...","password":"..."}  -> 201 {"ok":true,"user":{...}}
+//   POST /api/login     {"username":"...","password":"..."}  -> 200 + Set-Cookie: sid=...
+//   POST /api/logout                                         -> 200 {"ok":true} + 清 cookie
+//   GET  /api/me                                             -> 200 {"ok":true,"user":{...}} / 401
+//
+// 密码存储：`user.password` 存 `salt$SHA2(salt:password, 256)` 的十六进制文本，盐
+// 是 16 位随机十六进制（MySQL 的 UUID()+RAND() 派生）。哈希在 MySQL 里算 —— tap
+// 没有密码学库，自己实现 SHA-256 对演示项目不划算。校验时把存下来的盐取出来重算
+// 一遍比对；登录失败统一报 "invalid username or password"，不区分用户不存在还是
+// 密码错，避免枚举用户名。
+//
+// 会话：登录成功生成随机 token 写进 session 表，浏览器只拿 HttpOnly cookie。
+// 登出删行；过期判断用数据库的 NOW()（s.expires_at > NOW()），不依赖本机时钟。
+//
+// 演示级边界：这是给 http-demo 看的完整流程，不是生产级认证 —— 没做登录限流 /
+// 锁定、CSRF token、密码强度策略，SQL 走 escape 拼接而非预处理语句（见 db.tp）。
+
+import std.json as json;
+import std.parse as parse;
+import std.vec as vec;
+import std.vec.Vec;
+import db;
+import http;
+import http.Request;
+import http.Response;
+import mysql.mysql.Conn;
+import mysql.mysql.ResultSet;
+import text;
+
+const SESSION_COOKIE: String = "sid";
+const SESSION_MAX_AGE: i64 = 604800;                 // 7 天，和 issue_session 的 INTERVAL 7 DAY 对齐
+
+// ---------------------------------------------------------------------------
+// 四个处理函数：签名固定 *fn(&Request, &mut Response)，main 里挂到路由上。
+// ---------------------------------------------------------------------------
+
+pub fn register(request: &Request, response: &mut Response) {
+    let username: String = json_string(request.body, "username").trim();
+    let password: String = json_string(request.body, "password");
+
+    if (username.char_count() < 2 || username.char_count() > 50) {
+        reply_error(response, 400, "username must be 2-50 characters");
+        return;
+    }
+    if (!valid_username(username)) {
+        reply_error(response, 400, "username cannot contain whitespace or control characters");
+        return;
+    }
+    if (password.len() < 6 || password.len() > 64) {
+        reply_error(response, 400, "password must be 6-64 characters");
+        return;
+    }
+
+    let connected: Result<Conn, String> = db.connect();
+    match (connected) {
+        Result.Ok(conn) => {
+            create_user(&conn, response, username, password);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "database unavailable: " + reason);
+        }
+    }
+}
+
+pub fn login(request: &Request, response: &mut Response) {
+    let username: String = json_string(request.body, "username").trim();
+    let password: String = json_string(request.body, "password");
+    if (username.len() == 0 || password.len() == 0) {
+        reply_error(response, 400, "username and password are required");
+        return;
+    }
+
+    let connected: Result<Conn, String> = db.connect();
+    match (connected) {
+        Result.Ok(conn) => {
+            attempt_login(&conn, response, username, password);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "database unavailable: " + reason);
+        }
+    }
+}
+
+pub fn logout(request: &Request, response: &mut Response) {
+    let token: String = cookie_value(request, SESSION_COOKIE);
+    if (token.len() > 0) {
+        let connected: Result<Conn, String> = db.connect();
+        match (connected) {
+            Result.Ok(conn) => {
+                // 删除失败也照常清 cookie：客户端登出不该被数据库状态卡住。
+                let removed: Result<u64, String> = conn.exec(
+                    "DELETE FROM `session` WHERE token = '" + db.escape(token) + "'");
+                let ignored: bool = match (removed) {
+                    Result.Ok(value) => true,
+                    Result.Err(reason) => false,
+                };
+            }
+            Result.Err(reason) => {}
+        }
+    }
+    response.set_header("Set-Cookie", "sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    response.reply_json(200, "{\"ok\":true}");
+}
+
+pub fn me(request: &Request, response: &mut Response) {
+    let token: String = cookie_value(request, SESSION_COOKIE);
+    if (token.len() == 0) {
+        reply_error(response, 401, "not logged in");
+        return;
+    }
+    let connected: Result<Conn, String> = db.connect();
+    match (connected) {
+        Result.Ok(conn) => {
+            let found: Result<ResultSet, String> = conn.query(
+                "SELECT u.id, u.username, u.role FROM `session` s JOIN `user` u"
+                + " ON u.id = s.user_id WHERE s.token = '" + db.escape(token)
+                + "' AND s.expires_at > NOW() LIMIT 1");
+            match (found) {
+                Result.Ok(rows) => {
+                    let more: Result<bool, String> = rows.next();
+                    match (more) {
+                        Result.Ok(has) => {
+                            if (!has) {
+                                reply_error(response, 401, "not logged in");
+                                return;
+                            }
+                            let id: i64 = unwrap_or(rows.get_i64(0), 0);
+                            let username: String = rows.get_string(1);
+                            let role: String = rows.get_string(2);
+                            response.reply_json(200,
+                                "{\"ok\":true,\"user\":" + user_json(id as u64, username, role) + "}");
+                        }
+                        Result.Err(reason) => {
+                            reply_error(response, 500, "query failed: " + reason);
+                        }
+                    }
+                }
+                Result.Err(reason) => {
+                    reply_error(response, 500, "query failed: " + reason);
+                }
+            }
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "database unavailable: " + reason);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 注册 / 登录的内部流程（连接已经建好之后的部分）
+// ---------------------------------------------------------------------------
+
+fn create_user(conn: &Conn, response: &mut Response, username: String, password: String) {
+    let escaped_name: String = db.escape(username);
+
+    // 先查重，重名直接 409。并发下的重名由唯一索引兜底（INSERT 报 errno 1062）。
+    let existing: Result<ResultSet, String> = conn.query(
+        "SELECT id FROM `user` WHERE username = '" + escaped_name + "' LIMIT 1");
+    match (existing) {
+        Result.Ok(rows) => {
+            let more: Result<bool, String> = rows.next();
+            match (more) {
+                Result.Ok(has) => {
+                    if (has) {
+                        reply_error(response, 409, "username already taken");
+                        return;
+                    }
+                }
+                Result.Err(reason) => {
+                    reply_error(response, 500, "query failed: " + reason);
+                    return;
+                }
+            }
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "query failed: " + reason);
+            return;
+        }
+    }
+
+    // 盐在 MySQL 侧生成：UUID()+RAND() 取 SHA2 的前 16 位十六进制。
+    let salt_result: Result<String, String> = first_cell(conn,
+        "SELECT SUBSTRING(SHA2(CONCAT(UUID(), RAND(), NOW()), 256), 1, 16)");
+    let salt: String = "";
+    match (salt_result) {
+        Result.Ok(value) => {
+            salt = value;
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "cannot generate salt: " + reason);
+            return;
+        }
+    }
+    if (salt.len() == 0) {
+        reply_error(response, 500, "cannot generate salt");
+        return;
+    }
+
+    let escaped_salt: String = db.escape(salt);
+    let escaped_password: String = db.escape(password);
+    // password 列存 `salt$hash`：哈希和盐在一条 SQL 里由 MySQL 算好。
+    let sql: String = "INSERT INTO `user` (username, password, role) VALUES ('"
+        + escaped_name + "', CONCAT('" + escaped_salt + "', '$', SHA2(CONCAT('"
+        + escaped_salt + "', ':', '" + escaped_password + "'), 256)), 'user')";
+    let inserted: Result<u64, String> = conn.exec(sql);
+    match (inserted) {
+        Result.Ok(value) => {
+            let id: u64 = conn.insert_id();
+            response.reply_json(201,
+                "{\"ok\":true,\"user\":" + user_json(id, username, "user") + "}");
+        }
+        Result.Err(reason) => {
+            if (conn.errno() == 1062) {                  // 唯一索引冲突：并发注册撞名
+                reply_error(response, 409, "username already taken");
+            } else {
+                reply_error(response, 500, "insert failed: " + reason);
+            }
+        }
+    }
+}
+
+fn attempt_login(conn: &Conn, response: &mut Response, username: String, password: String) {
+    let found: Result<ResultSet, String> = conn.query(
+        "SELECT id, username, role, password FROM `user` WHERE username = '"
+        + db.escape(username) + "' LIMIT 1");
+    match (found) {
+        Result.Ok(rows) => {
+            let more: Result<bool, String> = rows.next();
+            match (more) {
+                Result.Ok(has) => {
+                    if (!has) {
+                        reply_error(response, 401, "invalid username or password");
+                        return;
+                    }
+                    let id: i64 = unwrap_or(rows.get_i64(0), 0);
+                    let stored_name: String = rows.get_string(1);
+                    let role: String = rows.get_string(2);
+                    let stored: String = rows.get_string(3);
+
+                    // stored = salt$hash：把盐取出来用同样的公式重算一遍比对。
+                    let sep: i64 = stored.find("$");
+                    if (sep <= 0) {
+                        reply_error(response, 401, "invalid username or password");
+                        return;
+                    }
+                    let salt: String = stored.slice(0, sep as uint);
+                    let expected_hash: String = stored.slice(sep as uint + 1, stored.len());
+                    let computed: Result<String, String> = first_cell(conn,
+                        "SELECT SHA2(CONCAT('" + db.escape(salt) + "', ':', '"
+                        + db.escape(password) + "'), 256)");
+                    let matches: bool = false;
+                    match (computed) {
+                        Result.Ok(value) => {
+                            matches = value == expected_hash;
+                        }
+                        Result.Err(reason) => {
+                            reply_error(response, 500, "query failed: " + reason);
+                            return;
+                        }
+                    }
+                    if (!matches) {
+                        reply_error(response, 401, "invalid username or password");
+                        return;
+                    }
+                    issue_session(conn, response, id, stored_name, role);
+                }
+                Result.Err(reason) => {
+                    reply_error(response, 500, "query failed: " + reason);
+                }
+            }
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "query failed: " + reason);
+        }
+    }
+}
+
+fn issue_session(conn: &Conn, response: &mut Response, id: i64, username: String, role: String) {
+    let token_result: Result<String, String> = first_cell(conn,
+        "SELECT SHA2(CONCAT(UUID(), RAND(), NOW()), 256)");
+    let token: String = "";
+    match (token_result) {
+        Result.Ok(value) => {
+            token = value;
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "cannot create session: " + reason);
+            return;
+        }
+    }
+    if (token.len() == 0) {
+        reply_error(response, 500, "cannot create session");
+        return;
+    }
+
+    // 顺手清掉过期会话：没有定时任务，登录时扫一遍最省事。
+    let cleaned: Result<u64, String> = conn.exec("DELETE FROM `session` WHERE expires_at < NOW()");
+    let ignored_cleanup: bool = match (cleaned) {
+        Result.Ok(value) => true,
+        Result.Err(reason) => false,
+    };
+
+    let id_text: String = parse.format_i64(id);
+    let inserted: Result<u64, String> = conn.exec(
+        "INSERT INTO `session` (token, user_id, expires_at) VALUES ('" + db.escape(token)
+        + "', " + id_text + ", DATE_ADD(NOW(), INTERVAL 7 DAY))");
+    match (inserted) {
+        Result.Ok(value) => {
+            let touched: Result<u64, String> = conn.exec(
+                "UPDATE `user` SET update_time = NOW() WHERE id = " + id_text);
+            let ignored_touch: bool = match (touched) {
+                Result.Ok(rows) => true,
+                Result.Err(reason) => false,
+            };
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "cannot create session: " + reason);
+            return;
+        }
+    }
+
+    response.set_header("Set-Cookie",
+        SESSION_COOKIE + "=" + token + "; Path=/; HttpOnly; SameSite=Lax; Max-Age="
+        + parse.format_i64(SESSION_MAX_AGE));
+    response.reply_json(200,
+        "{\"ok\":true,\"user\":" + user_json(id as u64, username, role) + "}");
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+fn reply_error(response: &mut Response, status: i32, message: String) {
+    response.reply_json(status,
+        "{\"ok\":false,\"error\":" + json.escape_quoted(message) + "}");
+}
+
+fn user_json(id: u64, username: String, role: String): String {
+    return "{\"id\":" + parse.format_i64(id as i64)
+        + ",\"username\":" + json.escape_quoted(username)
+        + ",\"role\":" + json.escape_quoted(role) + "}";
+}
+
+// 取结果集第一行第一列文本；没有行返回空串，出错返回 Err。
+fn first_cell(conn: &Conn, sql: String): Result<String, String> {
+    let queried: Result<ResultSet, String> = conn.query(sql);
+    match (queried) {
+        Result.Ok(rows) => {
+            let more: Result<bool, String> = rows.next();
+            match (more) {
+                Result.Ok(has) => {
+                    if (!has) {
+                        return Result<String, String>.Ok("");
+                    }
+                    return Result<String, String>.Ok(rows.get_string(0));
+                }
+                Result.Err(reason) => {
+                    return Result<String, String>.Err(reason);
+                }
+            }
+        }
+        Result.Err(reason) => {
+            return Result<String, String>.Err(reason);
+        }
+    }
+}
+
+// 从 Cookie 请求头里取指定名字的值；没有返回空串。
+fn cookie_value(request: &Request, name: String): String {
+    let raw: String = request.header("cookie");
+    if (raw.len() == 0) {
+        return "";
+    }
+    let parts: Vec<String> = text.split(raw, 59);                // ';'
+    let index: uint = 0;
+    while (index < parts.len()) {
+        let part: String = parts.get(index).trim();
+        let eq: i64 = part.find("=");
+        if (eq > 0) {
+            let key: String = part.slice(0, eq as uint).trim();
+            if (key == name) {
+                let value: String = part.slice(eq as uint + 1, part.len()).trim();
+                vec.free(parts);
+                return value;
+            }
+        }
+        index = index + 1;
+    }
+    vec.free(parts);
+    return "";
+}
+
+// 从平铺 JSON 对象里取字符串字段（"key":"value"）。找不到或类型不对返回空串。
+//
+// 演示级的够用解析：不处理嵌套对象、数字 / 布尔字段、重复键。tap 的 std.json
+// 只有转义 / 反转义，没有完整的解析器；登录注册的 body 只有两个字符串字段，
+// 不值得为此引入一整套 JSON AST。
+fn json_string(body: String, key: String): String {
+    let needle: String = "\"" + key + "\"";
+    let at: i64 = body.find(needle);
+    if (at < 0) {
+        return "";
+    }
+    let index: uint = at as uint + needle.len();
+    while (index < body.len() && is_space_byte(body.byte_at(index))) {
+        index = index + 1;
+    }
+    if (index >= body.len() || body.byte_at(index) != 58) {      // ':'
+        return "";
+    }
+    index = index + 1;
+    while (index < body.len() && is_space_byte(body.byte_at(index))) {
+        index = index + 1;
+    }
+    if (index >= body.len() || body.byte_at(index) != 34) {      // '"'
+        return "";
+    }
+    index = index + 1;
+
+    let start: uint = index;
+    while (index < body.len()) {
+        let byte: u8 = body.byte_at(index);
+        if (byte == 92) {                                        // '\\'：跳过被转义的字节
+            index = index + 2;
+            continue;
+        }
+        if (byte == 34) {                                        // '"'
+            break;
+        }
+        index = index + 1;
+    }
+    if (index >= body.len()) {                                   // 引号没闭合
+        return "";
+    }
+    let inner: String = body.slice(start, index);
+    let unescaped: Result<String, String> = json.unescape(inner);
+    match (unescaped) {
+        Result.Ok(value) => {
+            return value;
+        }
+        Result.Err(reason) => {
+            return "";
+        }
+    }
+}
+
+fn is_space_byte(byte: u8): bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13;
+}
+
+// 用户名不允许空白和控制字符：去掉首尾空白后，中间也不能有。
+fn valid_username(name: String): bool {
+    let index: uint = 0;
+    while (index < name.len()) {
+        let byte: u8 = name.byte_at(index);
+        if (byte <= 32 || byte == 127) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}

@@ -1,4 +1,10 @@
 [package]
 name = "http-demo"
 version = "0.1.0"
-entry = "src/main.tp"
+
+[dependencies]
+# 依赖名会成为 import 的首段（tapm 把 packages/<名>/src 注册成 <名>=<路径> 别名），
+# 必须是合法标识符；上游包名 tap-mysql 带连字符写不进 import，所以这里叫 mysql。
+# 用法：import mysql.mysql; / import mysql.mysql.Conn;
+mysql = { path = "../tap-mysql" }
+sqlite = { path = "../tap-sqlite3" }

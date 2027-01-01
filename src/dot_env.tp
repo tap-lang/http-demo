@@ -1,0 +1,241 @@
+// dot_env：读取 .env 文件，给 main 的配置提供「进程环境 > .env > 默认值」三级查找。
+//
+// .env 是开发时的本地配置（数据库地址、端口之类），不进版本控制；同一个 KEY
+// 已经设了进程环境变量时以环境为准 —— 和 dotenv 的约定一致，方便部署时用真实
+// 环境变量覆盖本地默认。
+//
+// 为什么不把 KEY/VALUE 注入回进程环境（走 setenv / _putenv_s）：tap 没有平台
+// 条件编译，extern 声明两边符号都得在链接期解析，Linux 上没有 _putenv_s 会直接
+// 链接失败；putenv 又有「字符串所有权归环境、调用后不能释放」的悬垂问题。所以
+// 这里只做解析，调用方拿着返回的表用 lookup() 查 —— 对只有一个 main 的程序来说
+// 效果和注入环境完全一样，还少了跨平台的坑。
+//
+// 支持的格式（够用就好，刻意保持简单）：
+//   KEY=value              裸值，首尾空白去掉
+//   KEY="a\tb\nc \"d\""    双引号，处理 \n \t \r \" \\ 转义
+//   KEY='raw $value'       单引号，字面量，不处理转义
+//   export KEY=value       行首 export 前缀（shell 导出的 .env 也能吃）
+//   # 整行注释             空行忽略
+//
+// 刻意不做的：行内注释（`KEY=value # 注释` 的尾巴会进值 —— URL 里的 # 不该被
+// 吃掉；要注释就写整行）；多行值（引号内换行）；变量插值（${OTHER}）。
+
+import std.env as env;
+import std.fs as fs;
+import std.string as strings;
+import std.string_builder as sb;
+import std.string_builder.StringBuilder;
+import std.vec as vec;
+import std.vec.Vec;
+
+// 一条 KEY=VALUE。空 name 表示「这一行没产出条目」（空行 / 注释），调用方跳过。
+pub struct Entry {
+    name: String,
+    value: String,
+}
+
+// 读取并解析 .env。文件不存在返回空表 —— .env 是可选配置，缺了不算错误；
+// 存在但某一行解析失败才返回 Err（带行号）。
+pub fn load(path: String): Result<Vec<Entry>, String> {
+    let entries: Vec<Entry> = vec.new();
+    if (!fs.exists(path)) {
+        return Result<Vec<Entry>, String>.Ok(entries);
+    }
+    let loaded: Result<String, String> = fs.read_text(path);
+    let text: String = "";
+    match (loaded) {
+        Result.Ok(value) => {
+            text = value;
+        }
+        Result.Err(reason) => {
+            return Result<Vec<Entry>, String>.Err(
+                "dot_env: cannot read " + path + ": " + reason);
+        }
+    }
+
+    // Windows 记事本会给 UTF-8 文件加 BOM（EF BB BF），第一行的 KEY 会带上脏
+    // 字节过不了 valid_key，这里剥掉。
+    let body: String = text;
+    if (body.len() >= 3 && body.byte_at(0) == 239 && body.byte_at(1) == 187
+        && body.byte_at(2) == 191) {
+        body = body.slice(3, body.len());
+    }
+
+    // strings.lines 处理了 CRLF 和结尾换行，逐行解析。
+    let lines: Vec<String> = strings.lines(body);
+    let index: uint = 0;
+    while (index < lines.len()) {
+        let line: String = lines.get(index).trim();
+        let parsed: Result<Entry, String> = parse_line(line, index as i64 + 1);
+        let entry: Entry = Entry { name: "", value: "" };
+        match (parsed) {
+            Result.Ok(value) => {
+                entry = value;
+            }
+            Result.Err(reason) => {
+                return Result<Vec<Entry>, String>.Err(reason);
+            }
+        }
+        if (entry.name.len() > 0) {
+            entries.push(entry);
+        }
+        index = index + 1;
+    }
+    return Result<Vec<Entry>, String>.Ok(entries);
+}
+
+// 三级查找：进程环境非空就用环境值，否则查 .env 的表，都没有给 fallback。
+//
+// 「环境里设了空串」和「没设置」区分不开（env.var 对不存在返回空串）——配置
+// 项的空值本来就少有语义，接受这个限制。
+pub fn lookup(entries: &Vec<Entry>, name: String, fallback: String): String {
+    let from_env: String = env.var(name);
+    if (from_env.len() > 0) {
+        return from_env;
+    }
+    let index: uint = 0;
+    while (index < entries.len()) {
+        let entry: Entry = entries.get(index);
+        if (entry.name == name) {
+            return entry.value;
+        }
+        index = index + 1;
+    }
+    return fallback;
+}
+
+// 解析一行。空行 / 注释返回空 name 的 Entry，由调用方跳过；格式错误返回 Err。
+//
+// line 已经 trim 过（load 里做了），所以行首注释判断看第一个字节就够。
+fn parse_line(line: String, number: i64): Result<Entry, String> {
+    if (line.len() == 0 || line.byte_at(0) == 35) {          // '#'
+        return Result<Entry, String>.Ok(Entry { name: "", value: "" });
+    }
+
+    // `export KEY=...`：剥掉前缀再按普通行走。前缀后必须紧跟空白（export_KEY
+    // 是个合法的 KEY 本身），剥完再 trim 一次把前导空白去掉。
+    let rest: String = line;
+    if (rest.starts_with("export ")) {
+        rest = rest.slice(7, rest.len()).trim();
+    }
+
+    // KEY 和 VALUE 以第一个 '=' 分界：VALUE 里可以再有 '='（base64、URL 参数）。
+    let eq: i64 = rest.find("=");
+    if (eq < 0) {
+        return Result<Entry, String>.Err(fail(number, "expected KEY=VALUE"));
+    }
+    let name: String = rest.slice(0, eq as uint).trim();
+    if (!valid_key(name)) {
+        return Result<Entry, String>.Err(
+            fail(number, "invalid key '" + name + "' (use [A-Za-z0-9_], not starting with a digit)"));
+    }
+    let raw: String = rest.slice(eq as uint + 1, rest.len()).trim();
+    let value: Result<String, String> = parse_value(raw, number);
+    let final_value: String = "";
+    match (value) {
+        Result.Ok(inner) => {
+            final_value = inner;
+        }
+        Result.Err(reason) => {
+            return Result<Entry, String>.Err(reason);
+        }
+    }
+    return Result<Entry, String>.Ok(Entry { name: name, value: final_value });
+}
+
+// 解析值的引号形式；裸值（含空值）原样返回。
+fn parse_value(raw: String, number: i64): Result<String, String> {
+    if (raw.len() == 0) {
+        return Result<String, String>.Ok("");
+    }
+    let first: u8 = raw.byte_at(0);
+    let last: uint = raw.len() - 1;
+
+    if (first == 34) {                                       // '"'
+        if (last == 0 || raw.byte_at(last) != 34) {
+            return Result<String, String>.Err(
+                fail(number, "double-quoted value has no closing quote"));
+        }
+        return unescape(raw.slice(1, last), number);
+    }
+    if (first == 39) {                                       // '\''
+        if (last == 0 || raw.byte_at(last) != 39) {
+            return Result<String, String>.Err(
+                fail(number, "single-quoted value has no closing quote"));
+        }
+        return Result<String, String>.Ok(raw.slice(1, last));
+    }
+    return Result<String, String>.Ok(raw);
+}
+
+// 双引号值的转义还原。认得 \n \t \r \" \\；其他转义原样保留（和 dotenv 的宽容
+// 行为一致，`\d` 就输出 `\d`）。尾部孤立的反斜杠算格式错误 —— 那几乎一定是
+// 手滑，宁可报错也不悄悄吞掉。
+fn unescape(inner: String, number: i64): Result<String, String> {
+    let builder: StringBuilder = sb.new();
+    let index: uint = 0;
+    while (index < inner.len()) {
+        let byte: u8 = inner.byte_at(index);
+        if (byte == 92) {                                    // '\\'
+            if (index + 1 >= inner.len()) {
+                builder.free();
+                return Result<String, String>.Err(
+                    fail(number, "dangling backslash in double-quoted value"));
+            }
+            let next: u8 = inner.byte_at(index + 1);
+            if (next == 110) {                               // n
+                builder.append_byte(10);                     // \n
+            } else if (next == 116) {                        // t
+                builder.append_byte(9);                      // \t
+            } else if (next == 114) {                        // r
+                builder.append_byte(13);                     // \r
+            } else if (next == 34 || next == 92) {           // " 或 \
+                builder.append_byte(next);
+            } else {
+                builder.append_byte(92);
+                builder.append_byte(next);
+            }
+            index = index + 2;
+        } else {
+            builder.append_byte(byte);
+            index = index + 1;
+        }
+    }
+    let text: String = builder.to_string();
+    builder.free();
+    return Result<String, String>.Ok(text);
+}
+
+// KEY 只收 [A-Za-z0-9_]，且不能以数字开头。环境变量名的通用惯例；宽松一点没
+// 好处 —— 名字写错的人更需要的是报错而不是静默生成一条查不到的配置。
+fn valid_key(name: String): bool {
+    if (name.len() == 0) {
+        return false;
+    }
+    let index: uint = 0;
+    while (index < name.len()) {
+        let byte: u8 = name.byte_at(index);
+        let letter: bool = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+        let digit: bool = byte >= 48 && byte <= 57;
+        if (!letter && !digit && byte != 95) {               // '_'
+            return false;
+        }
+        if (index == 0 && digit) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+// 统一错误消息格式，带行号。
+fn fail(number: i64, message: String): String {
+    let builder: StringBuilder = sb.new();
+    builder.append("dot_env: line ");
+    builder.append(number);
+    builder.append(": ");
+    builder.append(message);
+    let text: String = builder.to_string();
+    builder.free();
+    return text;
+}

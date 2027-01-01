@@ -6,29 +6,63 @@
 //
 // 试几条：
 //     curl -i http://127.0.0.1:8080/
-//     curl -i http://127.0.0.1:8080/hello/%E4%BD%A0%E5%A5%BD
-//     curl -i http://127.0.0.1:8080/users/42
-//     curl -i 'http://127.0.0.1:8080/search?q=http%20server'
-//     curl -i -X POST --data 'ping' http://127.0.0.1:8080/echo
-//     curl -i -X DELETE http://127.0.0.1:8080/users/42
+//     curl -i http://127.0.0.1:8080/login.html
+//     curl -i -X POST -H 'Content-Type: application/json' \
+//          -d '{"username":"alice","password":"secret123"}' http://127.0.0.1:8080/api/register
+//     curl -i -X POST -H 'Content-Type: application/json' \
+//          -d '{"username":"alice","password":"secret123"}' http://127.0.0.1:8080/api/login
+//     curl -i http://127.0.0.1:8080/health
 //
-// 分层：text（字节工具）→ http（报文）→ router（路由）→ server（连接循环）。
+// 分层：text（字节工具）→ http（报文）→ router（路由）→ server（连接循环）；
+// dot_env 读 .env，db 连 MySQL，auth 是登录注册的处理函数。
 // 这个文件只负责「有哪些路由」和「每个路由干什么」。
 
 import std.env as env;
+import std.fs as fs;
 import std.parse as parse;
 import std.json as json;
+import std.vec as vec;
+import std.vec.Vec;
+import auth;
+import db;
+import dot_env;
+import dot_env.Entry;
 import http;
 import http.Request;
 import http.Response;
 import router;
 import router.Router;
 import server;
+import text;
 
 fn main(): i32 {
-    let app: Router = router.new();
+    // 本地配置：.env 不进版本控制，缺了就用默认值；进程环境变量优先于 .env。
+    // 文件解析坏了直接退出 —— 配置错了比拿默认值悄悄跑起来更安全。
+    let cfg: Vec<Entry> = vec.new();
+    let loaded: Result<Vec<Entry>, String> = dot_env.load(".env");
+    match (loaded) {
+        Result.Ok(value) => {
+            cfg = value;
+        }
+        Result.Err(reason) => {
+            print("dot_env: {}\n", reason);
+            return 1;
+        }
+    }
 
-    app.get("/", &index);
+    // 保证 user / session 表存在；连不上 MySQL 直接退出 —— 登录注册全依赖它。
+    let schema: Result<i32, String> = db.ensure_schema();
+    match (schema) {
+        Result.Ok(value) => {}
+        Result.Err(reason) => {
+            print("db: {}\n", reason);
+            return 1;
+        }
+    }
+
+    let app: Router = router.new();
+    app.get("/", &page_index);
+    app.static("/public", &static_files);
     app.get("/health", &health);
     app.get("/hello/:name", &hello);
     app.get("/users/:id", &show_user);
@@ -36,13 +70,15 @@ fn main(): i32 {
     app.get("/search", &search);
     app.post("/echo", &echo);
     app.get("/old", &legacy_redirect);
+    app.post("/api/register", &auth.register);
+    app.post("/api/login", &auth.login);
+    app.post("/api/logout", &auth.logout);
+    app.get("/api/me", &auth.me);
 
-    let host: String = env.var("HOST");
-    if (host.len() == 0) {
-        host = "127.0.0.1";
-    }
+    // 三级查找：进程环境 > .env > 默认值（lookup 内部处理）。
+    let host: String = dot_env.lookup(&cfg, "HOST", "127.0.0.1");
     let port: u16 = 8080;
-    let port_text: String = env.var("PORT");
+    let port_text: String = dot_env.lookup(&cfg, "PORT", "");
     if (port_text.len() > 0) {
         let parsed: Result<i64, String> = parse.parse_i64(port_text);
         if (!is_err(parsed)) {
@@ -55,28 +91,98 @@ fn main(): i32 {
 
     // keep-alive 默认关：单线程 + 阻塞读的模型下，一条空闲的复用连接会卡住整个服务
     // （std.net 还没有超时和 poll）。本地压测时打开它才有意义。
-    let keep_alive: bool = env.var("KEEP_ALIVE") == "1";
+    let keep_alive: bool = dot_env.lookup(&cfg, "KEEP_ALIVE", "") == "1";
     return server.serve(host, port, app, keep_alive);
 }
 
-// 首页：把可用的端点列出来，省得开文档。
-fn index(request: &Request, response: &mut Response) {
-    let page: String = "<!doctype html><meta charset=\"utf-8\">"
-        + "<title>http-demo</title><h1>http-demo</h1><ul>"
-        + "<li><code>GET /</code> 这个页面</li>"
-        + "<li><code>GET /health</code> 健康检查</li>"
-        + "<li><code>GET /hello/:name</code> 打招呼，name 会做 URL 解码</li>"
-        + "<li><code>GET /users/:id</code> 一个假的用户</li>"
-        + "<li><code>DELETE /users/:id</code> 204</li>"
-        + "<li><code>GET /search?q=</code> 回显查询串</li>"
-        + "<li><code>POST /echo</code> 回显 body</li>"
-        + "<li><code>GET /old</code> 302 到 /</li>"
-        + "</ul>";
-    response.reply_html(200, page);
+// 静态资源统一入口：public/ 下的 html / css / js / 图片全走这里。
+//
+// `app.static("/public", &static_files)` 挂载目录前缀，剩余路径（/public/css/style.css
+// 的 `css/style.css`）由 router 放进 request.param("path")，这里当相对 public/ 的路径用。
+// 首页 `/` 单独指向 public/index.html（地址栏保持 `/`）。
+fn static_files(request: &Request, response: &mut Response) {
+    serve_public(request.param("path"), response);
+}
+
+fn page_index(request: &Request, response: &mut Response) {
+    serve_public("index.html", response);
+}
+
+// 按相对路径从 public/ 取文件：校验路径、查 Content-Type、读字节返回。
+//
+// fs.read_text 以 "rb" 打开读字节，不做 UTF-8 校验，所以图片这类二进制文件也能
+// 走同一条路（Response.body 按字节长度算 Content-Length，原样写回）。
+fn serve_public(relative: String, response: &mut Response) {
+    if (!safe_relative(relative)) {
+        response.reply_plain(400, "bad path\n");
+        return;
+    }
+    let loaded: Result<String, String> = fs.read_text("public/" + relative);
+    match (loaded) {
+        Result.Ok(content) => {
+            response.status = 200;
+            response.body = content;
+            response.set_header("Content-Type", content_type_of(relative));
+        }
+        Result.Err(reason) => {
+            response.reply_plain(404, "not found\n");
+        }
+    }
+}
+
+// 只收 public/ 下面的普通相对路径：空段（`//`、尾斜杠）、`.`、`..`、反斜杠一律拒绝，
+// 防目录穿越（/public/../.env 之类的请求）。
+fn safe_relative(relative: String): bool {
+    if (relative.len() == 0) {
+        return false;
+    }
+    let parts: Vec<String> = text.split(relative, 47);             // '/'
+    let ok: bool = true;
+    let index: uint = 0;
+    while (index < parts.len()) {
+        let part: String = parts.get(index);
+        if (part.len() == 0 || part == "." || part == ".." || part.contains("\\")) {
+            ok = false;
+            break;
+        }
+        index = index + 1;
+    }
+    vec.free(parts);
+    return ok;
+}
+
+// 按扩展名定 Content-Type（大小写不敏感）；不认识的当二进制流。
+fn content_type_of(relative: String): String {
+    let dot: i64 = -1;
+    let index: uint = 0;
+    while (index < relative.len()) {
+        if (relative.byte_at(index) == 46) {                       // '.'
+            dot = index as i64;
+        }
+        index = index + 1;
+    }
+    if (dot < 0) {
+        return "application/octet-stream";
+    }
+    let ext: String = text.to_lower(relative.slice(dot as uint + 1, relative.len()));
+    if (ext == "html" || ext == "htm") { return "text/html; charset=utf-8"; }
+    if (ext == "css") { return "text/css; charset=utf-8"; }
+    if (ext == "js") { return "application/javascript; charset=utf-8"; }
+    if (ext == "json") { return "application/json; charset=utf-8"; }
+    if (ext == "txt") { return "text/plain; charset=utf-8"; }
+    if (ext == "svg") { return "image/svg+xml"; }
+    if (ext == "png") { return "image/png"; }
+    if (ext == "jpg" || ext == "jpeg") { return "image/jpeg"; }
+    if (ext == "gif") { return "image/gif"; }
+    if (ext == "webp") { return "image/webp"; }
+    if (ext == "ico") { return "image/x-icon"; }
+    if (ext == "woff") { return "font/woff"; }
+    if (ext == "woff2") { return "font/woff2"; }
+    return "application/octet-stream";
 }
 
 fn health(request: &Request, response: &mut Response) {
-    let body: String = "{\"status\":\"ok\",\"routes\":8}";
+    let body: String = "{\"status\":\"ok\",\"routes\":12}";
     response.reply_json(200, body);
 }
 

@@ -1,0 +1,13 @@
+# Generated automatically; do not edit manually
+version = 1
+
+[[package]]
+name = "mysql"
+version = ""
+source = "path+../../tap-mysql"
+
+[[package]]
+name = "sqlite"
+version = ""
+source = "path+../../tap-sqlite3"
+

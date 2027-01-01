@@ -15,7 +15,7 @@ pub fn case(): Case {
 }
 
 impl Case {
-    fn fail(&mut self, message: String) {
+    pub fn fail(&mut self, message: String) {
         print("    FAIL: {}\n", message);
         self.failures = self.failures + 1;
     }

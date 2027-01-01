@@ -1,0 +1,140 @@
+// db：MySQL 连接与表结构。
+//
+// 连接参数来自 .env 的 DB_*（DB_HOST / DB_PORT / DB_DATABASE / DB_USERNAME /
+// DB_PASSWORD），和 dot_env 的三级查找一致：进程环境变量优先。
+//
+// 没有长连接：单线程服务器，每个请求 connect 一次、离开作用域 Conn 的 Drop
+// 自动 mysql_close。本地 MySQL 建连是毫秒级，换来的是没有空闲超时、断线重连
+// 这些状态问题；等哪天要上连接池再说。
+//
+// 演示级安全边界：SQL 用文本协议 + escape() 拼字面量（tap-mysql 的预处理语句
+// 还没做）。escape() 按 mysql_real_escape_string 的规则转义引号、反斜杠和
+// 控制字符，但「拼字符串」本身不是参数化的替代品 —— 上生产要换 MYSQL_STMT。
+
+import std.parse as parse;
+import std.string_builder as sb;
+import std.string_builder.StringBuilder;
+import std.vec as vec;
+import std.vec.Vec;
+import dot_env;
+import dot_env.Entry;
+import mysql.mysql as mysql;
+import mysql.mysql.Conn;
+
+// 表结构。user 沿用 docs/db.sql 的设计（create_time 改成 DEFAULT CURRENT_TIMESTAMP，
+// 并给 username 加了唯一索引防并发重名）；session 是登录会话，cookie 里只放 token。
+//
+// 写成函数而不是 const：tap 的全局常量初始化不支持字符串拼接。
+fn user_table_sql(): String {
+    return "CREATE TABLE IF NOT EXISTS `user` ("
+        + "`id` int(11) NOT NULL AUTO_INCREMENT,"
+        + "`username` varchar(50) NOT NULL COMMENT '用户名',"
+        + "`password` varchar(100) NOT NULL COMMENT '登录密码（salt$sha256 十六进制）',"
+        + "`role` text NOT NULL COMMENT '角色',"
+        + "`create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',"
+        + "`update_time` datetime DEFAULT NULL COMMENT '更新时间',"
+        + "PRIMARY KEY (`id`),"
+        + "UNIQUE KEY `uniq_username` (`username`)"
+        + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户表'";
+}
+
+fn session_table_sql(): String {
+    return "CREATE TABLE IF NOT EXISTS `session` ("
+        + "`token` varchar(64) NOT NULL,"
+        + "`user_id` int(11) NOT NULL,"
+        + "`expires_at` datetime NOT NULL,"
+        + "`create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        + "PRIMARY KEY (`token`),"
+        + "KEY `idx_user_id` (`user_id`),"
+        + "KEY `idx_expires_at` (`expires_at`)"
+        + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='登录会话'";
+}
+
+// 用 .env 的 DB_* 配置建一个连接。
+pub fn connect(): Result<Conn, String> {
+    let cfg: Vec<Entry> = vec.new();
+    let loaded: Result<Vec<Entry>, String> = dot_env.load(".env");
+    match (loaded) {
+        Result.Ok(value) => {
+            cfg = value;
+        }
+        Result.Err(reason) => {
+            return Result<Conn, String>.Err("cannot read .env: " + reason);
+        }
+    }
+
+    let host: String = dot_env.lookup(&cfg, "DB_HOST", "127.0.0.1");
+    let port: u32 = 3306;
+    let port_text: String = dot_env.lookup(&cfg, "DB_PORT", "3306");
+    let parsed: Result<i64, String> = parse.parse_i64(port_text);
+    if (!is_err(parsed)) {
+        let value: i64 = unwrap_or(parsed, 3306);
+        if (value > 0 && value < 65536) {
+            port = value as u32;
+        }
+    }
+    let user: String = dot_env.lookup(&cfg, "DB_USERNAME", "root");
+    let password: String = dot_env.lookup(&cfg, "DB_PASSWORD", "");
+    let database: String = dot_env.lookup(&cfg, "DB_DATABASE", "http_demo");
+    return mysql.connect(host, port, user, password, database);
+}
+
+// 保证 user / session 两张表存在。启动时调一次；失败让调用方决定是否退出。
+pub fn ensure_schema(): Result<i32, String> {
+    let connected: Result<Conn, String> = connect();
+    match (connected) {
+        Result.Ok(conn) => {
+            let user_table: Result<u64, String> = conn.exec(user_table_sql());
+            match (user_table) {
+                Result.Ok(value) => {}
+                Result.Err(reason) => {
+                    return Result<i32, String>.Err("create table `user` failed: " + reason);
+                }
+            }
+            let session_table: Result<u64, String> = conn.exec(session_table_sql());
+            match (session_table) {
+                Result.Ok(value) => {}
+                Result.Err(reason) => {
+                    return Result<i32, String>.Err("create table `session` failed: " + reason);
+                }
+            }
+            return Result<i32, String>.Ok(0);
+        }
+        Result.Err(reason) => {
+            return Result<i32, String>.Err("cannot connect mysql: " + reason);
+        }
+    }
+}
+
+// 把值转义成能塞进单引号 SQL 字面量的文本（不含两侧引号）。
+// 规则对齐 mysql_real_escape_string：' " \ 和 NUL / \n / \r / Ctrl-Z。
+// 字符串按字节处理，UTF-8 多字节序列原样保留 —— 引号和反斜杠都是 ASCII，
+// 不会出现在多字节字符的续字节里。
+pub fn escape(value: String): String {
+    let builder: StringBuilder = sb.new();
+    let index: uint = 0;
+    while (index < value.len()) {
+        let byte: u8 = value.byte_at(index);
+        if (byte == 39) {                                        // '\''
+            builder.append("\\'");
+        } else if (byte == 92) {                                 // '\\'
+            builder.append("\\\\");
+        } else if (byte == 34) {                                 // '"'
+            builder.append("\\\"");
+        } else if (byte == 10) {                                 // '\n'
+            builder.append("\\n");
+        } else if (byte == 13) {                                 // '\r'
+            builder.append("\\r");
+        } else if (byte == 0) {                                  // NUL
+            builder.append("\\0");
+        } else if (byte == 26) {                                 // Ctrl-Z
+            builder.append("\\Z");
+        } else {
+            builder.append_byte(byte);
+        }
+        index = index + 1;
+    }
+    let text: String = builder.to_string();
+    builder.free();
+    return text;
+}

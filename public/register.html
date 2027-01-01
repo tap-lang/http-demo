@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>注册 · http-demo</title>
+    <link rel="stylesheet" href="/public/css/style.css">
+</head>
+<body>
+    <div class="card">
+        <div class="brand"><img src="/public/img/logo.svg" alt="">http<span>-demo</span></div>
+        <div class="subtitle">创建一个新账号</div>
+
+        <form id="form" novalidate>
+            <div class="error" id="error"></div>
+            <label>用户名 <span class="hint">2-50 个字符，不能含空格</span>
+                <input id="username" name="username" type="text" autocomplete="username"
+                       placeholder="例如 alice" required>
+            </label>
+            <label>密码 <span class="hint">6-64 个字符</span>
+                <input id="password" name="password" type="password" autocomplete="new-password"
+                       placeholder="设置密码" required>
+            </label>
+            <label>确认密码
+                <input id="confirm" name="confirm" type="password" autocomplete="new-password"
+                       placeholder="再输入一次" required>
+            </label>
+            <button id="submit" type="submit">注册</button>
+        </form>
+
+        <div class="foot">已有账号？<a href="/public/login.html">去登录</a> · <a href="/">返回首页</a></div>
+    </div>
+
+    <script src="/public/js/register.js"></script>
+</body>
+</html>

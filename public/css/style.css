@@ -1,0 +1,234 @@
+/* http-demo 登录注册页面的公共样式：index / login / register 三个页面共用。 */
+
+:root {
+    --card: #ffffff;
+    --text: #1c2333;
+    --muted: #6b7488;
+    --line: #e3e7f0;
+    --primary: #4f6ef7;
+    --primary-dark: #3b57d6;
+    --danger: #d64545;
+    --radius: 14px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, #eef1fb 0%, #f7f4fb 100%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+    padding: 24px;
+}
+
+.card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 36px 32px;
+    box-shadow: 0 12px 40px rgba(31, 45, 90, 0.08);
+}
+
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+.brand img {
+    width: 26px;
+    height: 26px;
+}
+.brand span { color: var(--primary); }
+
+.subtitle {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 14px;
+}
+
+/* ---- 首页：登录状态卡片 ---- */
+
+.loading {
+    margin-top: 28px;
+    color: var(--muted);
+    font-size: 14px;
+}
+
+.avatar {
+    width: 64px;
+    height: 64px;
+    margin: 28px auto 12px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--primary), #8b5cf6);
+    color: #fff;
+    font-size: 28px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.who {
+    text-align: center;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+.role {
+    display: inline-block;
+    margin: 10px auto 0;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #eef2ff;
+    color: var(--primary-dark);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.center { text-align: center; }
+
+.meta {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px dashed var(--line);
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
+}
+
+.actions {
+    margin-top: 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+/* ---- 按钮 ---- */
+
+.btn {
+    display: block;
+    width: 100%;
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    font-size: 15px;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, transform 0.05s;
+}
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.6; cursor: default; }
+
+.btn-primary {
+    background: var(--primary);
+    color: #fff;
+}
+.btn-primary:hover { background: var(--primary-dark); }
+
+.btn-ghost {
+    background: #fff;
+    color: var(--text);
+    border-color: var(--line);
+}
+.btn-ghost:hover { border-color: var(--primary); color: var(--primary); }
+
+.btn-danger-ghost {
+    background: #fff;
+    color: var(--danger);
+    border-color: #f3d6d6;
+}
+.btn-danger-ghost:hover { background: #fdf3f3; }
+
+/* ---- 登录 / 注册表单 ---- */
+
+form {
+    margin-top: 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+}
+
+input {
+    width: 100%;
+    padding: 11px 13px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    font-size: 15px;
+    color: var(--text);
+    background: #fafbfe;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+}
+input:focus {
+    border-color: var(--primary);
+    background: #fff;
+    box-shadow: 0 0 0 3px rgba(79, 110, 247, 0.15);
+}
+
+.hint {
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.error {
+    display: none;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #fdf3f3;
+    border: 1px solid #f3d6d6;
+    color: var(--danger);
+    font-size: 13px;
+}
+.error.show { display: block; }
+
+form button {
+    margin-top: 4px;
+    width: 100%;
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: none;
+    background: var(--primary);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, opacity 0.15s;
+}
+form button:hover { background: var(--primary-dark); }
+form button:disabled { opacity: 0.6; cursor: default; }
+
+.foot {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px dashed var(--line);
+    text-align: center;
+    font-size: 13px;
+    color: var(--muted);
+}
+.foot a {
+    color: var(--primary);
+    text-decoration: none;
+    font-weight: 600;
+}
+.foot a:hover { text-decoration: underline; }

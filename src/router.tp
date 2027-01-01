@@ -3,6 +3,11 @@
 // 模式里以 ':' 开头的段是参数（`/users/:id`），其余段逐字节比对；段数必须相等，
 // 所以 `/a` 和 `/a/b` 不会互相匹配。匹配成功时把参数塞进 request.params。
 //
+// 静态资源不用模式语法，单独用 `app.static("/public", &handler)` 挂载目录前缀：
+// 普通路由优先匹配，都没命中时才轮到静态挂载，剩余路径放进 request.param("path")。
+// 静态挂载不是「一条模式」而是「一个目录」，所以模式里没有 `*` 通配符 —— 不和方法
+// 通配（`add` 的 method 传 "*"）混在一起，也没有 glob（`*` 只匹配一段）的歧义。
+//
 // 处理函数用**函数指针**而不是字符串名字：tap 支持 `*fn(...)`，`&handler` 就能拿到
 // 地址，签名在编译期就校验 —— 用名字查表的话，拼错了要等运行期才发现。
 
@@ -31,14 +36,25 @@ impl Route {
     }
 }
 
+// 静态目录挂载：prefix 下的 GET 请求交给 handler，剩余路径放进 params 的 "path"。
+//
+//   app.static("/public", &static_files);
+//   GET /public/css/style.css  →  request.param("path") == "css/style.css"
+pub struct StaticMount {
+    prefix: String,
+    handler: *fn(&Request, &mut Response),
+}
+
 pub struct Router {
     routes: Vec<Route>,
+    statics: Vec<StaticMount>,
 }
 
 // 空路由表。没有接收者，所以只能当模块函数调（`Router.new()` 这条语法还没有）。
 pub fn new(): Router {
     let routes: Vec<Route> = vec.new<Route>();
-    return Router { routes: routes };
+    let statics: Vec<StaticMount> = vec.new<StaticMount>();
+    return Router { routes: routes, statics: statics };
 }
 
 impl Router {
@@ -47,6 +63,12 @@ impl Router {
                handler: *fn(&Request, &mut Response)) {
         vec.push(&mut self.routes,
                  Route { method: method, pattern: pattern, handler: handler });
+    }
+
+    // 挂载一个静态目录前缀：prefix（不带尾斜杠）本身和其下的 GET 请求都交给 handler，
+    // 剩余路径放进 request.param("path")。普通路由优先匹配，都没命中才轮到静态挂载。
+    pub fn static(&mut self, prefix: String, handler: *fn(&Request, &mut Response)) {
+        vec.push(&mut self.statics, StaticMount { prefix: prefix, handler: handler });
     }
 
     pub fn get(&mut self, pattern: String, handler: *fn(&Request, &mut Response)) {
@@ -103,14 +125,57 @@ impl Router {
             let allow: String = join(&allowed);
             response.set_header("Allow", allow);
             response.reply_plain(405, "405 Method Not Allowed\n");
-        } else {
-            response.reply_plain(404, "404 Not Found\n");
+            return;
         }
+        // 普通路由没有任何路径命中，才轮到静态目录挂载。
+        if (self.dispatch_static(request, response)) {
+            return;
+        }
+        response.reply_plain(404, "404 Not Found\n");
+    }
+
+    // 静态挂载匹配：prefix 不带尾斜杠，匹配 prefix 本身和 prefix/... 下的 GET 请求。
+    // 剩余路径放进 params 的 "path"（prefix 本身匹配时为空串）。
+    // 非 GET 请求给 405 + Allow: GET。返回 true 表示已写响应（命中，或命中但方法不对）。
+    fn dispatch_static(&self, request: &mut Request, response: &mut Response): bool {
+        let statics: &Vec<StaticMount> = &self.statics;
+        let index: uint = 0;
+        while (index < statics.len()) {
+            let mount: StaticMount = statics.get(index);
+            index = index + 1;
+            let prefix: String = mount.prefix;
+            let rest: String = "";
+            let matched: bool = false;
+            if (request.path == prefix) {
+                matched = true;
+                rest = "";
+            } else if (request.path.starts_with(prefix + "/")) {
+                matched = true;
+                rest = request.path.slice(prefix.len() + 1, request.path.len());
+            }
+            if (!matched) {
+                continue;
+            }
+            if (!text.equals_ignore_case(request.method, "GET")) {
+                response.set_header("Allow", "GET");
+                response.reply_plain(405, "405 Method Not Allowed\n");
+                return true;
+            }
+            let params: Vec<Header> = vec.new<Header>();
+            vec.push(&mut params, Header { name: "path", value: rest });
+            request.params = params;
+            let handler: *fn(&Request, &mut Response) = mount.handler;
+            handler(request, response);
+            return true;
+        }
+        return false;
     }
 }
 
 // 模式与路径是否匹配；匹配时把 `:name` 的实参推进 params。
 //
+// 段由 '/' 分隔，`/users/:id` 里的 `:id` 匹配一段并把值存进 params[id]；其余段
+// 逐字节比对，段数必须相等（尾斜杠算一段，`/a` 与 `/a/` 不同）。
 // 纯函数，两个输入都是 String，挂在哪个类型上都不自然，所以留作模块函数。
 pub fn match_path(pattern: String, path: String, params: &mut Vec<Header>): bool {
     let pattern_parts: Vec<String> = text.split(pattern, 47);      // '/'
