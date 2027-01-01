@@ -14,6 +14,8 @@
 
 import std.vec as vec;
 import std.vec.Vec;
+import std.bytes as bytes;
+import std.bytes.Bytes;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
 import std.parse as parse;
@@ -43,7 +45,7 @@ pub struct Request {
     version: String,         // "HTTP/1.1"
     headers: Vec<Header>,
     params: Vec<Header>,     // 路由参数，由 router.dispatch 填
-    body: String,
+    body: Bytes,             // 请求体原始字节（按 Content-Length 收，可以是任意二进制）
 }
 
 pub struct Response {
@@ -97,6 +99,12 @@ impl Request {
             }
         }
         return "";
+    }
+
+    // 把 body 当文本取出来（JSON、表单文本用）：按字节复制成 String，不做 UTF-8 校验。
+    // 二进制内容（上传的文件等）直接读 self.body，别经过这里。
+    pub fn body_text(&self): String {
+        return bytes.to_string(&self.body);
     }
 
     // 取 query 参数，值做 URL 解码；没有返回空串。
@@ -166,7 +174,7 @@ fn empty_request(): Request {
     let params: Vec<Header> = vec.new<Header>();
     return Request {
         method: "", target: "", path: "", query: "", version: "",
-        headers: headers, params: params, body: "",
+        headers: headers, params: params, body: bytes.new(),
     };
 }
 
@@ -415,47 +423,48 @@ impl Connection {
             return ReadOutcome.TooLarge;
         }
 
+        // body 是任意字节（JSON、multipart 里的图片……），用 Bytes 装而不是 String。
         // pending 里头部之后可能已经带了全部或一部分 body；超出 body 的字节属于
         // 流水线里的下一个请求，继续留在 pending。
         let body_length: uint = wanted as uint;
         let buffered: uint = self.pending.len() - head_length;
         if (buffered >= body_length) {
-            request.body = self.pending.slice(head_length, head_length + body_length);
+            let complete: Bytes = bytes.with_capacity(body_length);
+            bytes.extend(&mut complete,
+                         self.pending.slice(head_length, head_length + body_length));
             self.pending = self.pending.slice(head_length + body_length, self.pending.len());
+            request.body = complete;
             return ReadOutcome.Ready(request);
         }
 
-        // body 用 StringBuilder 攒。每块 4 KiB 逐次拼接是 O(n²) 的拷贝，几 MB 的
-        // 上传就能明显感觉到，而且每轮都会多留一份中间串。
-        let builder: StringBuilder = sb.with_capacity(body_length);
-        builder.append(self.pending.slice(head_length, self.pending.len()));
+        // 已经读进来的那部分先放进 body，后面的块按需追加（Bytes 扩容按 2 倍增长，
+        // 不会像逐块拼 String 那样每次拷贝整个前缀）。
+        let body: Bytes = bytes.with_capacity(body_length);
+        bytes.extend(&mut body, self.pending.slice(head_length, self.pending.len()));
         self.pending = "";
         let received: uint = buffered;
         while (received < body_length) {
             let chunk: Result<String, String> = read_chunk(&self.socket);
             if (is_err(chunk)) {
-                builder.free();
                 return ReadOutcome.Failed(error_text(chunk));
             }
             let piece: String = unwrap_or(chunk, "");
             if (piece.len() == 0) {
-                builder.free();
                 return ReadOutcome.Failed("connection closed in the middle of a body");
             }
             let needed: uint = body_length - received;
             if (piece.len() <= needed) {
-                builder.append(piece);
+                bytes.extend(&mut body, piece);
                 received = received + piece.len();
             } else {
-                builder.append(piece.slice(0, needed));
+                bytes.extend(&mut body, piece.slice(0, needed));
                 self.pending = piece.slice(needed, piece.len());
                 received = body_length;
             }
         }
 
         // 4. body 收完，多出来的字节（流水线里的下一个请求）留在 pending。
-        request.body = builder.to_string();
-        builder.free();
+        request.body = body;
         return ReadOutcome.Ready(request);
     }
 
@@ -535,6 +544,6 @@ pub fn parse_head(head: String): Result<Request, String> {
         version: version,
         headers: headers,
         params: params,
-        body: "",
+        body: bytes.new(),
     });
 }

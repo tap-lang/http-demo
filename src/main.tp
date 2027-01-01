@@ -237,14 +237,15 @@ fn search(request: &Request, response: &mut Response) {
     response.reply_json(200, body);
 }
 
-// POST body：Content-Length 由 http 层负责收齐，这里只管读。
+// POST body：Content-Length 由 http 层负责收齐（Bytes，二进制安全），这里当文本读。
 fn echo(request: &Request, response: &mut Response) {
     let content_type: String = request.header("content-type");
-    let body: String = "{\"method\":" + json.escape_quoted(request.method)
+    let body: String = request.body_text();
+    let payload: String = "{\"method\":" + json.escape_quoted(request.method)
         + ",\"path\":" + json.escape_quoted(request.path)
         + ",\"content_type\":" + json.escape_quoted(content_type)
-        + ",\"body\":" + json.escape_quoted(request.body) + "}";
-    response.reply_json(200, body);
+        + ",\"body\":" + json.escape_quoted(body) + "}";
+    response.reply_json(200, payload);
 }
 
 fn legacy_redirect(request: &Request, response: &mut Response) {

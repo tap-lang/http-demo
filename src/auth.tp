@@ -41,8 +41,9 @@ const SESSION_MAX_AGE: i64 = 604800;                 // 7 天，和 issue_sessio
 // ---------------------------------------------------------------------------
 
 pub fn register(request: &Request, response: &mut Response) {
-    let username: String = json_string(request.body, "username").trim();
-    let password: String = json_string(request.body, "password");
+    let body: String = request.body_text();
+    let username: String = json_string(body, "username").trim();
+    let password: String = json_string(body, "password");
 
     if (username.char_count() < 2 || username.char_count() > 50) {
         reply_error(response, 400, "username must be 2-50 characters");
@@ -69,8 +70,9 @@ pub fn register(request: &Request, response: &mut Response) {
 }
 
 pub fn login(request: &Request, response: &mut Response) {
-    let username: String = json_string(request.body, "username").trim();
-    let password: String = json_string(request.body, "password");
+    let body: String = request.body_text();
+    let username: String = json_string(body, "username").trim();
+    let password: String = json_string(body, "password");
     if (username.len() == 0 || password.len() == 0) {
         reply_error(response, 400, "username and password are required");
         return;
@@ -164,8 +166,9 @@ pub fn change_password(request: &Request, response: &mut Response) {
         reply_error(response, 401, "not logged in");
         return;
     }
-    let old_password: String = json_string(request.body, "old_password");
-    let new_password: String = json_string(request.body, "new_password");
+    let body: String = request.body_text();
+    let old_password: String = json_string(body, "old_password");
+    let new_password: String = json_string(body, "new_password");
     if (old_password.len() == 0 || new_password.len() == 0) {
         reply_error(response, 400, "old_password and new_password are required");
         return;

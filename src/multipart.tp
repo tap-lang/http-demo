@@ -4,14 +4,18 @@
 // 分片 Content-Type、原始字节）。不处理嵌套 multipart、Content-Transfer-Encoding
 // （浏览器表单不会用）、preamble / epilogue 的内容（只要求 boundary 在行首）。
 //
-// 纯函数：输入 Content-Type 头和 body，输出 Part 列表，不碰网络也不碰磁盘，
-// 所以可以脱离服务器单测（tests/multipart_parse.tp）。
+// 纯函数：输入 Content-Type 头和 Bytes 形式的 body，输出 Part 列表，不碰网络也不碰
+// 磁盘，所以可以脱离服务器单测（tests/multipart_parse.tp）。
 //
-// body 里的字节按 String 原样保存（tap 的 String 是长度 + 字节缓冲，不做 UTF-8
-// 校验，可以装 PNG / JPEG 这类二进制），查找分隔符走 String.find（按字节 memcmp）。
+// 字节处理：body 和分片数据都是 std.bytes.Bytes（任意二进制，不假设是文本）；
+// 只有分片头那几行是文本，才转成 String 解析。查找分隔符直接在 &[u8] 切片上扫。
 
 import std.vec as vec;
 import std.vec.Vec;
+import std.bytes as bytes;
+import std.bytes.Bytes;
+import std.string_builder as sb;
+import std.string_builder.StringBuilder;
 import text;
 
 // 一个分片最多 16 个：头像上传只需要 1 个，多出来的字段要么是攻击，要么是用法不对。
@@ -24,7 +28,7 @@ pub struct Part {
     name: String,            // Content-Disposition 的 name="..."
     filename: String,        // Content-Disposition 的 filename="..."，普通字段为空
     content_type: String,    // 分片自己的 Content-Type，没有为空
-    data: String,            // 分片原始字节（不含头、不含前后的 CRLF）
+    data: Bytes,             // 分片原始字节（不含头、不含前后的 CRLF）
 }
 
 // 从 Content-Type 头里取 boundary 参数；不是 multipart/form-data 或没有合法
@@ -79,43 +83,40 @@ pub fn boundary_of(content_type: String): String {
 }
 
 // 解析整个 multipart 请求体。成功返回所有分片（顺序与 body 里一致）。
-pub fn parse(content_type: String, body: String): Result<Vec<Part>, String> {
+pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
     let boundary: String = boundary_of(content_type);
     if (boundary.len() == 0) {
         return Result<Vec<Part>, String>.Err("missing or invalid multipart boundary");
     }
     let delimiter: String = "--" + boundary;
     let marker: String = "\r\n" + delimiter;
+    let raw: &[u8] = bytes.as_slice(body);
     let parts: Vec<Part> = vec.new<Part>();
 
     // 第一个分隔符：前面允许有 preamble，但分隔符必须在一行开头（0 或 CRLF 之后）。
-    let first: i64 = body.find(delimiter);
+    let first: i64 = find_bytes(raw, delimiter, 0);
     if (first < 0) {
         vec.free(parts);
         return Result<Vec<Part>, String>.Err("multipart boundary not found in body");
     }
-    if (first > 0 && !(first >= 2
-            && body.byte_at(first as uint - 2) == 13
-            && body.byte_at(first as uint - 1) == 10)) {
+    let first_at: uint = first as uint;
+    if (first_at > 0 && !(first_at >= 2 && raw[first_at - 2] == 13 && raw[first_at - 1] == 10)) {
         vec.free(parts);
         return Result<Vec<Part>, String>.Err("multipart boundary is not at a line start");
     }
 
-    let cursor: uint = first as uint + delimiter.len();
+    let cursor: uint = first_at + delimiter.len();
     let closing: bool = false;
     while (!closing) {
         // 分隔符之后：`--` 是收尾；否则是 [空白] CRLF，接着下一个分片。
-        if (cursor + 2 <= body.len()
-                && body.byte_at(cursor) == 45 && body.byte_at(cursor + 1) == 45) {
+        if (cursor + 2 <= raw.len() && raw[cursor] == 45 && raw[cursor + 1] == 45) {
             closing = true;
             continue;
         }
-        while (cursor < body.len()
-                && (body.byte_at(cursor) == 32 || body.byte_at(cursor) == 9)) {
+        while (cursor < raw.len() && (raw[cursor] == 32 || raw[cursor] == 9)) {
             cursor = cursor + 1;
         }
-        if (cursor + 2 > body.len()
-                || body.byte_at(cursor) != 13 || body.byte_at(cursor + 1) != 10) {
+        if (cursor + 2 > raw.len() || raw[cursor] != 13 || raw[cursor + 1] != 10) {
             vec.free(parts);
             return Result<Vec<Part>, String>.Err("malformed multipart delimiter line");
         }
@@ -125,26 +126,24 @@ pub fn parse(content_type: String, body: String): Result<Vec<Part>, String> {
             return Result<Vec<Part>, String>.Err("too many multipart fields");
         }
 
-        // 分片头：到空行为止。
-        let tail: String = body.slice(cursor, body.len());
-        let head_end: i64 = tail.find("\r\n\r\n");
+        // 分片头：到空行为止（头部是 ASCII 文本，转成 String 再解析）。
+        let head_end: i64 = find_bytes(raw, "\r\n\r\n", cursor);
         if (head_end < 0) {
             vec.free(parts);
             return Result<Vec<Part>, String>.Err("malformed multipart part headers");
         }
-        let head: String = tail.slice(0, head_end as uint);
-        let content_start: uint = cursor + head_end as uint + 4;
+        let head: String = range_to_string(raw, cursor, head_end as uint);
+        let content_start: uint = head_end as uint + 4;
 
         // 分片数据：到下一个 "\r\n--boundary" 为止。数据里普通的 CRLF 不受影响，
         // 只有「CRLF + --boundary」才是分界。
-        let after: String = body.slice(content_start, body.len());
-        let data_end: i64 = after.find(marker);
+        let data_end: i64 = find_bytes(raw, marker, content_start);
         if (data_end < 0) {
             vec.free(parts);
             return Result<Vec<Part>, String>.Err("unterminated multipart part");
         }
-        let data: String = after.slice(0, data_end as uint);
-        cursor = content_start + data_end as uint + 2 + delimiter.len();
+        let data: Bytes = slice_bytes(raw, content_start, data_end as uint);
+        cursor = data_end as uint + 2 + delimiter.len();
 
         let part: Part = Part { name: "", filename: "", content_type: "", data: data };
         let lines: Vec<String> = text.split(head, 10);              // '\n'，'\r' 由 trim 收掉
@@ -169,18 +168,72 @@ pub fn parse(content_type: String, body: String): Result<Vec<Part>, String> {
     return Result<Vec<Part>, String>.Ok(parts);
 }
 
-// 按字段名找第一个分片。用返回 Part + bool 太绕，调用方拿空 name 判断即可；
-// 这里提供遍历用的辅助：找不到返回 name 为空的分片。
-pub fn find_part(parts: &Vec<Part>, name: String): Part {
+// 按字段名找第一个分片，返回下标；找不到返回 -1。
+// 不返回 Part 本身：data 是 Bytes（拥有型缓冲区，不可 Copy），调用方拿
+// vec.get_ref(&parts, index) 的引用用。
+pub fn find_part(parts: &Vec<Part>, name: String): i64 {
     let index: uint = 0;
     while (index < parts.len()) {
-        let part: Part = parts.get(index);
+        let part: &Part = vec.get_ref(parts, index);
         if (part.name == name) {
-            return part;
+            return index as i64;
         }
         index = index + 1;
     }
-    return Part { name: "", filename: "", content_type: "", data: "" };
+    return -1;
+}
+
+// 在字节切片里从 from 开始找 ASCII needle，返回下标；找不到返回 -1。
+// std.bytes 没有查找方法，String.find 只收 String —— 这里按字节直接扫。
+fn find_bytes(haystack: &[u8], needle: String, from: uint): i64 {
+    let length: uint = needle.len();
+    if (length == 0) {
+        return from as i64;
+    }
+    if (from >= haystack.len() || length > haystack.len() - from) {
+        return -1;
+    }
+    let index: uint = from;
+    while (index + length <= haystack.len()) {
+        let matched: bool = true;
+        let offset: uint = 0;
+        while (offset < length) {
+            if (haystack[index + offset] != needle.byte_at(offset)) {
+                matched = false;
+                break;
+            }
+            offset = offset + 1;
+        }
+        if (matched) {
+            return index as i64;
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
+// 复制切片 [start, end) 成一个独立的 Bytes。
+fn slice_bytes(source: &[u8], start: uint, end: uint): Bytes {
+    let out: Bytes = bytes.with_capacity(end - start);
+    let index: uint = start;
+    while (index < end) {
+        bytes.push(&mut out, source[index]);
+        index = index + 1;
+    }
+    return out;
+}
+
+// 把切片 [start, end) 复制成 String（分片头用，内容只有 ASCII 头行）。
+fn range_to_string(source: &[u8], start: uint, end: uint): String {
+    let builder: StringBuilder = sb.with_capacity(end - start);
+    let index: uint = start;
+    while (index < end) {
+        sb.append_byte(&mut builder, source[index]);
+        index = index + 1;
+    }
+    let out: String = sb.to_string(&builder);
+    sb.free(builder);
+    return out;
 }
 
 // 从 Content-Disposition 的值里取参数：

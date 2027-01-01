@@ -24,10 +24,10 @@ curl -i -X DELETE http://127.0.0.1:8080/users/42
 | 文件 | 职责 | 依赖 |
 |---|---|---|
 | `src/text.tp` | 字节级字符串工具：split / trim / find / URL 解码 / 大小写 | std.vec、std.string_builder |
-| `src/http.tp` | 报文层：`Request` / `Response` / `Connection`，解析与序列化 | std.net（只用到 send/recv） |
+| `src/http.tp` | 报文层：`Request` / `Response` / `Connection`（`body` 为 `std.bytes.Bytes`），解析与序列化 | std.net（只用到 send/recv） |
 | `src/router.tp` | 路由表：方法 + 模式匹配 + 参数提取 + 静态目录挂载 | http |
 | `src/server.tp` | 监听、accept、连接循环、日志 | http、router、std.net |
-| `src/multipart.tp` | `multipart/form-data` 解析：boundary 提取、切分片、取字段名/文件名/数据 | std.vec、text |
+| `src/multipart.tp` | `multipart/form-data` 解析：boundary 提取、切分片、取字段名/文件名/数据（`Bytes`） | std.vec、std.bytes、text |
 | `src/dot_env.tp` | 配置：解析 `.env`，进程环境 > .env > 默认值 三级查找 | std.fs、std.env、std.string |
 | `src/db.tp` | MySQL：读 `.env` 的 `DB_*` 建连、启动建表 / 补列、SQL 字面量转义 | tap-mysql、dot_env |
 | `src/auth.tp` | 注册 / 登录 / 登出 / 当前用户 / 修改密码（`/api/*` 处理函数） | db、http、std.json |
@@ -108,9 +108,11 @@ MySQL 已启动、`.env` 里配好 `DB_*`。启动时连不上数据库会直接
 
 上传走标准 `multipart/form-data`，解析在 `src/multipart.tp`（纯函数，可单测）：
 按 `Content-Type` 里的 boundary 切分片，取 `Content-Disposition` 的 `name` /
-`filename`、分片 `Content-Type` 和原始字节（二进制原样保留，不做 UTF-8 校验）。
-只支持这一种编码，不做嵌套 multipart、`Content-Transfer-Encoding`、带分号的
-filename；boundary 必须出现在行首。
+`filename`、分片 `Content-Type` 和原始字节。**二进制一律走 `std.bytes.Bytes`**：
+`Request.body` 和 `Part.data` 都是 `Bytes`（不假设内容是文本），解析直接在 `&[u8]`
+切片上按字节扫描，只有分片头那几行才转成 `String`；文本消费者用
+`request.body_text()` 显式转成 `String`。只支持这一种编码，不做嵌套 multipart、
+`Content-Transfer-Encoding`、带分号的 filename；boundary 必须出现在行首。
 
 头像接口（`src/avatar.tp`）：
 
@@ -163,6 +165,8 @@ request.header("content-type")     // 头，大小写不敏感
 request.param("id")                // 路由参数
 request.query_value("q")           // query 参数，值已 URL 解码
 request.wants_keep_alive()         // 这条连接要不要复用
+request.body                       // 请求体原始字节（std.bytes.Bytes，二进制安全）
+request.body_text()                // 请求体当文本取（String，不做 UTF-8 校验）
 
 response.header("allow")           // 响应头
 response.set_header("Location", "/")
