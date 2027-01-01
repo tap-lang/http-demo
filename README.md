@@ -25,11 +25,13 @@ curl -i -X DELETE http://127.0.0.1:8080/users/42
 |---|---|---|
 | `src/text.tp` | 字节级字符串工具：split / trim / find / URL 解码 / 大小写 | std.vec、std.string_builder |
 | `src/http.tp` | 报文层：`Request` / `Response` / `Connection`，解析与序列化 | std.net（只用到 send/recv） |
-| `src/router.tp` | 路由表：方法 + 模式匹配 + 参数提取 | http |
+| `src/router.tp` | 路由表：方法 + 模式匹配 + 参数提取 + 静态目录挂载 | http |
 | `src/server.tp` | 监听、accept、连接循环、日志 | http、router、std.net |
+| `src/multipart.tp` | `multipart/form-data` 解析：boundary 提取、切分片、取字段名/文件名/数据 | std.vec、text |
 | `src/dot_env.tp` | 配置：解析 `.env`，进程环境 > .env > 默认值 三级查找 | std.fs、std.env、std.string |
-| `src/db.tp` | MySQL：读 `.env` 的 `DB_*` 建连、启动建表、SQL 字面量转义 | tap-mysql、dot_env |
-| `src/auth.tp` | 注册 / 登录 / 登出 / 当前用户（`/api/*` 处理函数） | db、http、std.json |
+| `src/db.tp` | MySQL：读 `.env` 的 `DB_*` 建连、启动建表 / 补列、SQL 字面量转义 | tap-mysql、dot_env |
+| `src/auth.tp` | 注册 / 登录 / 登出 / 当前用户 / 修改密码（`/api/*` 处理函数） | db、http、std.json |
+| `src/avatar.tp` | 上传并更换头像（`POST /api/avatar`）：类型魔数校验、落盘、删旧文件 | db、auth、multipart、std.fs |
 | `src/main.tp` | 演示应用：只写「有哪些路由」和「每个路由做什么」 | 全部 |
 
 依赖是单向的：`main → server → router → http → text`（配置从 main 侧进）。`http`
@@ -56,8 +58,11 @@ main 拿到解析错误直接退出。
 
 ## 登录注册
 
-页面在 `public/`：`index.html`（登录状态）、`login.html`、`register.html`，样式在
-`public/css/style.css`，脚本在 `public/js/`（每页一个），图片在 `public/img/`。
+页面在 `public/`：`index.html`（登录状态 + 换头像）、`login.html`、`register.html`、
+`password.html`（修改密码），脚本在 `public/js/`（每页一个），图片在 `public/img/`。
+样式在 `public/css/`：`common.css` 是各页共用的基础样式（变量、卡片、按钮、表单、
+提示、页脚），每页再引自己的 `index.css` / `login.css` / `register.css` /
+`password.css` 放页面专用样式（目前只有首页有专用样式，其余三个文件留作扩展入口）。
 静态资源走**统一入口**：`app.static("/public", &static_files)` 挂载目录前缀，
 `main.tp` 的 `static_files` 把剩余路径（`request.param("path")`）当相对 `public/` 的
 文件路径，按扩展名给 Content-Type（html / css / js / json / svg / png / jpg / gif /
@@ -72,23 +77,60 @@ webp / ico / woff 等，不认识的当二进制流）；首页 `/` 单独指向
 | `POST /api/login` | `{"username","password"}` | 200 + `Set-Cookie: sid=…`（HttpOnly，7 天） | 401 用户名或密码错 |
 | `POST /api/logout` | — | 200，删会话并清 cookie | — |
 | `GET /api/me` | —（带 cookie） | 200 `{"ok":true,"user":{…}}` | 401 未登录 |
+| `POST /api/password` | `{"old_password","new_password"}`（带 cookie） | 200 + 新的 `Set-Cookie: sid=…` | 401 未登录 / 400 旧密码错或新密码不合法 |
+| `POST /api/avatar` | `multipart/form-data`，字段 `avatar`（带 cookie） | 200 `{"ok":true,"user":{…}}`（`avatar` 为 `/public/uploads/avatars/...`） | 401 未登录 / 400 缺文件或空文件 / 413 超过 2 MiB / 415 不是图片或不是 multipart |
+
+用户 JSON 统一带 `avatar` 字段：没上传过头像时是空串，上传后是可直接访问的
+`/public/uploads/avatars/<用户id>-<随机串>.<ext>`。
 
 数据存在 MySQL（`http_demo` 库，连接参数来自 `.env` 的 `DB_*`）：
 
 - 启动时 `db.ensure_schema()` 自动建表（`CREATE TABLE IF NOT EXISTS`），表结构见
-  `docs/db.sql`：`user`（id / username / password / role / create_time / update_time）
-  和 `session`（token / user_id / expires_at）。
+  `docs/db.sql`：`user`（id / username / password / role / avatar / create_time /
+  update_time）和 `session`（token / user_id / expires_at）。老库的 `user` 表没有
+  `avatar` 列时，启动会查 `information_schema` 后自动 `ALTER TABLE` 补上（MySQL 5.7
+  没有 `ADD COLUMN IF NOT EXISTS`）。
 - 密码不存明文：`user.password` 存 `盐$SHA2(盐:密码, 256)`，盐 16 位随机十六进制，
   哈希在 MySQL 侧算（tap 没有密码学库）。登录失败统一返回同一句话，不区分用户名
   不存在还是密码错。
 - 会话：登录生成随机 token 写 `session` 表，浏览器只拿 HttpOnly cookie；登出删行，
-  过期判断走数据库的 `NOW()`；登录时顺手清理过期会话。
+  过期判断走数据库的 `NOW()`；登录时顺手清理过期会话。修改密码校验旧密码后重算盐和
+  哈希、写 `update_time`，并删掉该用户全部会话（其他设备被踢下线），再给当前请求发
+  新 cookie。
 - 单线程服务器，每个请求建一次 MySQL 连接（`Conn` 的 Drop 自动关闭），没有连接池。
 - SQL 用文本协议 + `db.escape()` 拼字面量（tap-mysql 预处理语句还没做）；这是演示级
   边界，生产要换 `MYSQL_STMT` 预处理 + bcrypt/argon2。
 
 运行期需要 `libmariadb.dll` 在 `PATH` 上（MSYS2 UCRT64 的 `ucrt64/bin`），以及
 MySQL 已启动、`.env` 里配好 `DB_*`。启动时连不上数据库会直接报错退出。
+
+## 文件上传：更换头像
+
+上传走标准 `multipart/form-data`，解析在 `src/multipart.tp`（纯函数，可单测）：
+按 `Content-Type` 里的 boundary 切分片，取 `Content-Disposition` 的 `name` /
+`filename`、分片 `Content-Type` 和原始字节（二进制原样保留，不做 UTF-8 校验）。
+只支持这一种编码，不做嵌套 multipart、`Content-Transfer-Encoding`、带分号的
+filename；boundary 必须出现在行首。
+
+头像接口（`src/avatar.tp`）：
+
+```sh
+curl -b cookies.txt -F 'avatar=@avatar.png' http://127.0.0.1:8080/api/avatar
+```
+
+- 字段名必须是 `avatar`；必须已登录（用 `sid` cookie 认人）。
+- 类型**按文件头魔数判断**（PNG / JPEG / GIF / WebP），扩展名由服务端定，不看客户端
+  的文件名和 Content-Type —— 把 HTML 改名成 `.png` 传上来会被 415 拒掉，不会存成网页。
+- 文件上限 2 MiB；整个请求体上限 4 MiB（`http.MAX_BODY_BYTES`，超过直接 413，不读 body）。
+- 文件写到 `public/uploads/avatars/<用户id>-<随机串>.<ext>`（随机串由 MySQL 生成，
+  每次换头像都是新文件名，绕开浏览器缓存），`user.avatar` 存相对 `public/` 的路径；
+  静态资源本来就挂在 `/public` 上，无需再注册路由。
+- 新文件写完、库更新成功后才删旧头像；库更新失败会把新文件删掉。删旧文件只认
+  `uploads/avatars/` 前缀且不含 `..`。
+- `public/uploads/` 已在 `.gitignore` 里（运行时数据不进版本控制），启动时自动建目录。
+- 前端在首页（`public/index.html` + `js/index.js`）：点击头像或「更换头像」选图，
+  前端先挡类型 / 大小，再 `FormData` 提交（不手写 Content-Type，让浏览器带 boundary），
+  成功后直接用响应里的 `user` 刷新头像。
 
 ## 怎么写一个路由
 
@@ -128,7 +170,7 @@ response.reply_plain(200, "ok")    // 就地填 status / Content-Type / body
 response.reply_html(...)   response.reply_json(...)
 response.build(keep_alive)         // 序列化成线上字节
 
-conn.read_request()                // 读一个完整请求 → ReadOutcome
+conn.read_request()                // 读一个完整请求 → ReadOutcome（Ready / Closed / Failed / TooLarge）
 conn.send(&response, keep_alive)   // 写回去，处理「一次发不完」
 conn.close()
 
@@ -153,15 +195,21 @@ tapm test        # 或 TAPM=/path/to/tapm TAP=/path/to/tap tapm test
 |---|---|
 | `tests/text_utils.tp` | 切分（保留空段）、trim、查找、URL 解码、大小写 |
 | `tests/http_request.tp` | 请求行/头解析、query 取值、keep-alive 判定、响应序列化、坏报文 |
-| `tests/routing.tp` | 参数段匹配、段数不符、404 / 405 分派与 `Allow` 头 |
+| `tests/routing.tp` | 参数段匹配、段数不符、404 / 405 分派与 `Allow` 头、`app.static` 静态挂载与目录穿越拦截 |
+| `tests/multipart_parse.tp` | boundary 提取、单/多分片、数据里的 CRLF、空分片、坏报文 |
+| `tests/dot_env_parse.tp` | `.env` 解析（引号、转义、注释、CRLF/BOM、错误行号）与三级查找 |
 
 > 用例文件名不能和 `src/` 里的模块同名（`tests/text.tp` 会让 `import text;` 解析到用例
 > 自己，报 `entry file cannot import itself`），所以是 `text_utils.tp` / `routing.tp`。
 
 ## 已知限制
 
-- **不支持 chunked、100-continue、gzip、multipart**。请求体只按 `Content-Length` 收，
-  其余每一种都要额外的状态机，这个「简单框架」没有实现。
+- **不支持 chunked、100-continue、gzip**。请求体只按 `Content-Length` 收（浏览器的
+  `FormData` 上传会带 Content-Length，够用），其余每一种都要额外的状态机，这个
+  「简单框架」没有实现。
+- **请求体上限 4 MiB**（`http.MAX_BODY_BYTES`）。头部声明的 `Content-Length` 超过它
+  直接回 413 并关连接，不读 body；请求体用 `StringBuilder` 攒，逐块拼接是 O(n²)
+  的拷贝，几 MB 的上传上很明显。multipart 的解析限制见「文件上传」一节。
 - **keep-alive 默认关闭**。`std.net` 没有超时也没有 poll，`receive` 是纯阻塞的；单线程下
   一条「活着但不发请求」的连接会把整个服务锁死（浏览器常这么干）。要复用连接就用
   `KEEP_ALIVE=1` 启动，代价是并发客户端会互相排队。

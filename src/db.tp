@@ -20,9 +20,11 @@ import dot_env;
 import dot_env.Entry;
 import mysql.mysql as mysql;
 import mysql.mysql.Conn;
+import mysql.mysql.ResultSet;
 
 // 表结构。user 沿用 docs/db.sql 的设计（create_time 改成 DEFAULT CURRENT_TIMESTAMP，
 // 并给 username 加了唯一索引防并发重名）；session 是登录会话，cookie 里只放 token。
+// avatar 存头像文件相对 public/ 的路径（如 uploads/avatars/2-xxxx.png），空串表示没上传过。
 //
 // 写成函数而不是 const：tap 的全局常量初始化不支持字符串拼接。
 fn user_table_sql(): String {
@@ -31,6 +33,7 @@ fn user_table_sql(): String {
         + "`username` varchar(50) NOT NULL COMMENT '用户名',"
         + "`password` varchar(100) NOT NULL COMMENT '登录密码（salt$sha256 十六进制）',"
         + "`role` text NOT NULL COMMENT '角色',"
+        + "`avatar` varchar(255) NOT NULL DEFAULT '' COMMENT '头像（相对 public/ 的路径）',"
         + "`create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',"
         + "`update_time` datetime DEFAULT NULL COMMENT '更新时间',"
         + "PRIMARY KEY (`id`),"
@@ -80,6 +83,8 @@ pub fn connect(): Result<Conn, String> {
 }
 
 // 保证 user / session 两张表存在。启动时调一次；失败让调用方决定是否退出。
+// 老库里的 user 表没有 avatar 列（加头像功能之前建的），这里顺手补上 ——
+// MySQL 5.7 没有 ADD COLUMN IF NOT EXISTS，只能先查 information_schema。
 pub fn ensure_schema(): Result<i32, String> {
     let connected: Result<Conn, String> = connect();
     match (connected) {
@@ -98,10 +103,58 @@ pub fn ensure_schema(): Result<i32, String> {
                     return Result<i32, String>.Err("create table `session` failed: " + reason);
                 }
             }
+            let has_avatar: Result<bool, String> = column_exists(&conn, "user", "avatar");
+            match (has_avatar) {
+                Result.Ok(exists) => {
+                    if (!exists) {
+                        let altered: Result<u64, String> = conn.exec(
+                            "ALTER TABLE `user` ADD COLUMN `avatar` varchar(255) NOT NULL DEFAULT ''"
+                            + " COMMENT '头像（相对 public/ 的路径）' AFTER `role`");
+                        match (altered) {
+                            Result.Ok(value) => {}
+                            Result.Err(reason) => {
+                                return Result<i32, String>.Err(
+                                    "add column `avatar` failed: " + reason);
+                            }
+                        }
+                    }
+                }
+                Result.Err(reason) => {
+                    return Result<i32, String>.Err("inspect table `user` failed: " + reason);
+                }
+            }
             return Result<i32, String>.Ok(0);
         }
         Result.Err(reason) => {
             return Result<i32, String>.Err("cannot connect mysql: " + reason);
+        }
+    }
+}
+
+// 当前库里 table.column 是否存在（用 information_schema，不依赖库名写死）。
+fn column_exists(conn: &Conn, table: String, column: String): Result<bool, String> {
+    let queried: Result<ResultSet, String> = conn.query(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+        + " AND TABLE_NAME = '" + escape(table) + "' AND COLUMN_NAME = '"
+        + escape(column) + "'");
+    match (queried) {
+        Result.Ok(rows) => {
+            let more: Result<bool, String> = rows.next();
+            match (more) {
+                Result.Ok(has) => {
+                    if (!has) {
+                        return Result<bool, String>.Ok(false);
+                    }
+                    let count: i64 = unwrap_or(rows.get_i64(0), 0);
+                    return Result<bool, String>.Ok(count > 0);
+                }
+                Result.Err(reason) => {
+                    return Result<bool, String>.Err(reason);
+                }
+            }
+        }
+        Result.Err(reason) => {
+            return Result<bool, String>.Err(reason);
         }
     }
 }

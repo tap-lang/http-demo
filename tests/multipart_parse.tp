@@ -1,0 +1,123 @@
+// multipart.tp 的用例：boundary 提取、单/多分片、数据里带 CRLF、坏报文。
+//
+// 纯函数，不需要网络和磁盘：直接喂 Content-Type 头和 body 字符串。
+
+import multipart;
+import multipart.Part;
+import std.vec.Vec;
+import lib;
+import lib.Case;
+
+fn single_part(boundary: String, data: String): String {
+    return "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\n"
+        + "Content-Type: image/png\r\n"
+        + "\r\n"
+        + data
+        + "\r\n--" + boundary + "--\r\n";
+}
+
+fn main(): i32 {
+    let c: Case = lib.case();
+
+    // ---- boundary 提取 ----
+    c.expect_string(multipart.boundary_of("multipart/form-data; boundary=abc"), "abc",
+                    "普通 boundary");
+    c.expect_string(multipart.boundary_of("multipart/form-data; boundary=\"abc\""), "abc",
+                    "带引号的 boundary");
+    c.expect_string(multipart.boundary_of("multipart/form-data; charset=utf-8; boundary=xyz"),
+                    "xyz", "带其他参数");
+    c.expect_string(multipart.boundary_of("Multipart/Form-Data; BOUNDARY=xyz"), "xyz",
+                    "媒体类型和参数名大小写不敏感");
+    c.expect_string(multipart.boundary_of("application/json"), "", "不是 multipart");
+    c.expect_string(multipart.boundary_of("multipart/form-data"), "", "缺 boundary");
+    c.expect_string(multipart.boundary_of("multipart/form-data; boundary="), "", "空 boundary");
+    c.expect_string(multipart.boundary_of("multipart/form-data; boundary=\"a b\""), "",
+                    "boundary 含空格");
+
+    // ---- 单个文件分片 ----
+    let one: Result<Vec<Part>, String> =
+        multipart.parse("multipart/form-data; boundary=abc", single_part("abc", "PNGDATA"));
+    match (one) {
+        Result.Ok(parts) => {
+            c.expect_i32(parts.len() as i32, 1, "一个分片");
+            let part: Part = parts.get(0);
+            c.expect_string(part.name, "avatar", "name");
+            c.expect_string(part.filename, "a.png", "filename");
+            c.expect_string(part.content_type, "image/png", "分片 Content-Type");
+            c.expect_string(part.data, "PNGDATA", "分片数据");
+        }
+        Result.Err(reason) => {
+            c.fail("单分片解析失败: " + reason);
+        }
+    }
+
+    // ---- 两个分片：普通字段 + 文件；数据里的 CRLF 和中文原样保留 ----
+    let boundary: String = "----tapboundary";
+    let data: String = "第一行\r\n--不是分隔符\r\n第二行";
+    let body: String = "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=title\r\n"
+        + "\r\n"
+        + "hello\r\n"
+        + "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"avatar\"; filename=\"中文 名.png\"\r\n"
+        + "Content-Type: image/png\r\n"
+        + "\r\n"
+        + data + "\r\n"
+        + "--" + boundary + "--\r\n";
+    let two: Result<Vec<Part>, String> =
+        multipart.parse("multipart/form-data; boundary=" + boundary, body);
+    match (two) {
+        Result.Ok(parts) => {
+            c.expect_i32(parts.len() as i32, 2, "两个分片");
+            let title: Part = parts.get(0);
+            c.expect_string(title.name, "title", "不带引号的 name");
+            c.expect_string(title.filename, "", "普通字段没有 filename");
+            c.expect_string(title.content_type, "", "普通字段没有分片 Content-Type");
+            c.expect_string(title.data, "hello", "普通字段的值");
+            let file: Part = parts.get(1);
+            c.expect_string(file.name, "avatar", "文件字段 name");
+            c.expect_string(file.filename, "中文 名.png", "文件名原样保留（含空格和中文）");
+            c.expect_string(file.data, data, "数据里的 CRLF 不受影响");
+
+            let found: Part = multipart.find_part(&parts, "avatar");
+            c.expect_string(found.name, "avatar", "find_part 命中");
+            let missing: Part = multipart.find_part(&parts, "nope");
+            c.expect_string(missing.name, "", "find_part 找不到返回空 name");
+        }
+        Result.Err(reason) => {
+            c.fail("双分片解析失败: " + reason);
+        }
+    }
+
+    // ---- 空数据分片（浏览器提交空文件时就是这样）----
+    let empty: Result<Vec<Part>, String> =
+        multipart.parse("multipart/form-data; boundary=abc", single_part("abc", ""));
+    match (empty) {
+        Result.Ok(parts) => {
+            c.expect_i32(parts.len() as i32, 1, "空数据分片");
+            c.expect_string(parts.get(0).data, "", "空数据");
+        }
+        Result.Err(reason) => {
+            c.fail("空数据分片解析失败: " + reason);
+        }
+    }
+
+    // ---- 坏报文 ----
+    c.expect_true(is_err(multipart.parse("application/json", single_part("abc", "x"))),
+                  "Content-Type 不是 multipart");
+    c.expect_true(is_err(multipart.parse("multipart/form-data; boundary=abc",
+                                         "--other\r\n\r\nx\r\n--other--\r\n")),
+                  "body 里找不到 boundary");
+    c.expect_true(is_err(multipart.parse("multipart/form-data; boundary=abc",
+                                         "--abc\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue")),
+                  "缺少结束分隔符");
+    c.expect_true(is_err(multipart.parse("multipart/form-data; boundary=abc",
+                                         "--abc\r\nContent-Disposition: form-data; name=\"a\"\r\n")),
+                  "分片头没有空行");
+    c.expect_true(is_err(multipart.parse("multipart/form-data; boundary=abc",
+                                         "junk--abc\r\n\r\nx\r\n--abc--\r\n")),
+                  "分隔符不在行首");
+
+    return c.finish();
+}

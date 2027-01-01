@@ -1,0 +1,217 @@
+// avatar：上传并更换头像。
+//
+// 接口：POST /api/avatar，multipart/form-data，文件字段名 avatar，要求已登录。
+// 成功返回 200 {"ok":true,"user":{...,"avatar":"/public/uploads/avatars/..."}}。
+//
+// 存储：文件写到 public/uploads/avatars/<用户id>-<随机串>.<ext>，user.avatar 记
+// 相对 public/ 的路径；静态资源本来就挂在 /public 上，浏览器直接就能访问。
+// 文件名里的随机串由 MySQL 生成（和会话 token 同一套），每次换头像都是新文件名，
+// 浏览器缓存不会拿到旧图。
+//
+// 安全边界：
+//   - 类型按文件头魔数判断（PNG / JPEG / GIF / WebP），扩展名由服务端定，不信任
+//     客户端的文件名和 Content-Type —— 上传 HTML 之类的内容不会被当成网页存下来。
+//   - 单个文件 2 MiB 上限（整个请求体的 4 MiB 上限在 http.MAX_BODY_BYTES）。
+//   - 新文件写完、库更新成功之后才删旧文件；库更新失败会把新文件删掉，不留孤儿。
+//   - 删除旧文件只认 uploads/avatars/ 前缀且不含 ".."，数据库里万一有别的值不动它。
+
+import std.fs as fs;
+import std.json as json;
+import std.parse as parse;
+import std.vec as vec;
+import std.vec.Vec;
+import auth;
+import db;
+import http;
+import http.Request;
+import http.Response;
+import multipart;
+import multipart.Part;
+import mysql.mysql.Conn;
+import mysql.mysql.ResultSet;
+
+// 头像文件大小上限 2 MiB。
+pub const MAX_AVATAR_BYTES: uint = 2 * 1024 * 1024;
+
+// 相对 public/ 的目录（写进数据库）和相对项目根的目录（读写文件用）。
+// const 不能拼接，所以写成函数。
+fn avatar_relative_dir(): String {
+    return "uploads/avatars";
+}
+
+fn avatar_public_dir(): String {
+    return "public/uploads/avatars";
+}
+
+// 启动时确保 public/uploads/avatars 存在。make_dir 只建一级，所以分两次。
+pub fn ensure_storage(): Result<i32, String> {
+    let uploads_dir: String = "public/uploads";
+    let uploads: i32 = fs.make_dir(uploads_dir);
+    if (uploads != 0) {
+        if (!fs.is_dir(uploads_dir)) {
+            return Result<i32, String>.Err("cannot create public/uploads");
+        }
+    }
+    let avatars_dir: String = avatar_public_dir();
+    let avatars: i32 = fs.make_dir(avatars_dir);
+    if (avatars != 0) {
+        if (!fs.is_dir(avatars_dir)) {
+            return Result<i32, String>.Err("cannot create public/uploads/avatars");
+        }
+    }
+    return Result<i32, String>.Ok(0);
+}
+
+// POST /api/avatar
+pub fn upload(request: &Request, response: &mut Response) {
+    let token: String = auth.session_token(request);
+    if (token.len() == 0) {
+        reply_error(response, 401, "not logged in");
+        return;
+    }
+
+    let content_type: String = request.header("content-type");
+    if (multipart.boundary_of(content_type).len() == 0) {
+        reply_error(response, 415, "content type must be multipart/form-data");
+        return;
+    }
+    let parsed: Result<Vec<Part>, String> = multipart.parse(content_type, request.body);
+    let parts: Vec<Part> = vec.new<Part>();
+    match (parsed) {
+        Result.Ok(value) => {
+            parts = value;
+        }
+        Result.Err(reason) => {
+            reply_error(response, 400, reason);
+            return;
+        }
+    }
+
+    let file: Part = multipart.find_part(&parts, "avatar");
+    vec.free(parts);
+    if (file.name.len() == 0) {
+        reply_error(response, 400, "avatar file is required");
+        return;
+    }
+    if (file.data.len() == 0) {
+        reply_error(response, 400, "avatar file is empty");
+        return;
+    }
+    if (file.data.len() > MAX_AVATAR_BYTES) {
+        reply_error(response, 413, "avatar must be 2 MiB or smaller");
+        return;
+    }
+    let ext: String = detect_extension(file.data);
+    if (ext.len() == 0) {
+        reply_error(response, 415, "avatar must be a PNG, JPEG, GIF or WebP image");
+        return;
+    }
+
+    let connected: Result<Conn, String> = db.connect();
+    match (connected) {
+        Result.Ok(conn) => {
+            save_avatar(&conn, response, token, file.data, ext);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "database unavailable: " + reason);
+        }
+    }
+}
+
+// 连接已经建好之后的流程：查用户 → 写文件 → 更新 user.avatar → 删旧文件。
+fn save_avatar(conn: &Conn, response: &mut Response, token: String, data: String, ext: String) {
+    // 一次把用户、旧头像路径和随机串都查出来；随机串和会话 token 一样在 MySQL 侧生成。
+    let found: Result<ResultSet, String> = conn.query(
+        "SELECT u.id, u.username, u.role, u.avatar,"
+        + " SUBSTRING(SHA2(CONCAT(UUID(), RAND(), NOW()), 256), 1, 16)"
+        + " FROM `session` s JOIN `user` u ON u.id = s.user_id"
+        + " WHERE s.token = '" + db.escape(token) + "' AND s.expires_at > NOW() LIMIT 1");
+    match (found) {
+        Result.Ok(rows) => {
+            let more: Result<bool, String> = rows.next();
+            match (more) {
+                Result.Ok(has) => {
+                    if (!has) {
+                        reply_error(response, 401, "not logged in");
+                        return;
+                    }
+                    let id: i64 = unwrap_or(rows.get_i64(0), 0);
+                    let username: String = rows.get_string(1);
+                    let role: String = rows.get_string(2);
+                    let old_avatar: String = rows.get_string(3);
+                    let nonce: String = rows.get_string(4);
+
+                    let relative: String = avatar_relative_dir() + "/" + parse.format_i64(id)
+                        + "-" + nonce + "." + ext;
+                    let written: i64 = fs.write_text("public/" + relative, data);
+                    if (written < 0 || written != data.len() as i64) {
+                        fs.remove("public/" + relative);            // 写了一半的文件别留下
+                        reply_error(response, 500, "cannot save avatar");
+                        return;
+                    }
+
+                    let id_text: String = parse.format_i64(id);
+                    let updated: Result<u64, String> = conn.exec(
+                        "UPDATE `user` SET avatar = '" + db.escape(relative)
+                        + "', update_time = NOW() WHERE id = " + id_text);
+                    match (updated) {
+                        Result.Ok(value) => {
+                            // 新头像已经生效，旧文件没人引用了，删掉。
+                            if (old_avatar.starts_with("uploads/avatars/")
+                                    && !old_avatar.contains("..")) {
+                                fs.remove("public/" + old_avatar);
+                            }
+                            response.reply_json(200, "{\"ok\":true,\"user\":"
+                                + auth.user_json(id as u64, username, role, relative) + "}");
+                        }
+                        Result.Err(reason) => {
+                            fs.remove("public/" + relative);
+                            reply_error(response, 500, "update failed: " + reason);
+                        }
+                    }
+                }
+                Result.Err(reason) => {
+                    reply_error(response, 500, "query failed: " + reason);
+                }
+            }
+        }
+        Result.Err(reason) => {
+            reply_error(response, 500, "query failed: " + reason);
+        }
+    }
+}
+
+// 按文件头魔数判断图片类型，返回扩展名；不认识返回空串。
+fn detect_extension(data: String): String {
+    if (data.len() >= 8
+            && data.byte_at(0) == 137 && data.byte_at(1) == 80
+            && data.byte_at(2) == 78 && data.byte_at(3) == 71
+            && data.byte_at(4) == 13 && data.byte_at(5) == 10
+            && data.byte_at(6) == 26 && data.byte_at(7) == 10) {
+        return "png";
+    }
+    if (data.len() >= 3
+            && data.byte_at(0) == 255 && data.byte_at(1) == 216 && data.byte_at(2) == 255) {
+        return "jpg";
+    }
+    if (data.len() >= 6
+            && data.byte_at(0) == 71 && data.byte_at(1) == 73 && data.byte_at(2) == 70
+            && data.byte_at(3) == 56
+            && (data.byte_at(4) == 55 || data.byte_at(4) == 57)
+            && data.byte_at(5) == 97) {
+        return "gif";
+    }
+    if (data.len() >= 12
+            && data.byte_at(0) == 82 && data.byte_at(1) == 73
+            && data.byte_at(2) == 70 && data.byte_at(3) == 70
+            && data.byte_at(8) == 87 && data.byte_at(9) == 69
+            && data.byte_at(10) == 66 && data.byte_at(11) == 80) {
+        return "webp";
+    }
+    return "";
+}
+
+fn reply_error(response: &mut Response, status: i32, message: String) {
+    response.reply_json(status,
+        "{\"ok\":false,\"error\":" + json.escape_quoted(message) + "}");
+}

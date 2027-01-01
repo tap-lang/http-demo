@@ -92,11 +92,11 @@ fn main(): i32 {
     files_app.get("/health", &other);
     files_app.static("/public", &files);
 
-    let static_hit: Request = parse("GET /public/css/style.css HTTP/1.1\r\n\r\n");
+    let static_hit: Request = parse("GET /public/css/common.css HTTP/1.1\r\n\r\n");
     let static_ok: Response = http.new_response(200);
     files_app.dispatch(&mut static_hit, &mut static_ok);
     c.expect_i32(static_ok.status, 200, "静态挂载命中");
-    c.expect_string(static_ok.body, "file css/style.css", "剩余路径进 param(path)");
+    c.expect_string(static_ok.body, "file css/common.css", "剩余路径进 param(path)");
 
     let static_root: Request = parse("GET /public HTTP/1.1\r\n\r\n");
     let static_root_ok: Response = http.new_response(200);

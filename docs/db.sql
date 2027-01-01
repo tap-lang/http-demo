@@ -6,6 +6,7 @@ CREATE TABLE `user` (
   `username` varchar(50) NOT NULL COMMENT '用户名',
   `password` varchar(100) NOT NULL COMMENT '登录密码（salt$sha256 十六进制）',
   `role` text NOT NULL COMMENT '角色',
+  `avatar` varchar(255) NOT NULL DEFAULT '' COMMENT '头像（相对 public/ 的路径）',
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` datetime DEFAULT NULL COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,

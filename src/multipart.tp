@@ -1,0 +1,215 @@
+// multipart：解析 multipart/form-data 请求体。
+//
+// 只做这一种编码的解析：按 boundary 把 body 切成若干 Part（字段名、可选文件名、
+// 分片 Content-Type、原始字节）。不处理嵌套 multipart、Content-Transfer-Encoding
+// （浏览器表单不会用）、preamble / epilogue 的内容（只要求 boundary 在行首）。
+//
+// 纯函数：输入 Content-Type 头和 body，输出 Part 列表，不碰网络也不碰磁盘，
+// 所以可以脱离服务器单测（tests/multipart_parse.tp）。
+//
+// body 里的字节按 String 原样保存（tap 的 String 是长度 + 字节缓冲，不做 UTF-8
+// 校验，可以装 PNG / JPEG 这类二进制），查找分隔符走 String.find（按字节 memcmp）。
+
+import std.vec as vec;
+import std.vec.Vec;
+import text;
+
+// 一个分片最多 16 个：头像上传只需要 1 个，多出来的字段要么是攻击，要么是用法不对。
+pub const MAX_PARTS: uint = 16;
+
+// boundary 最长 70 个字符（RFC 2046 §5.1.1）。
+const MAX_BOUNDARY_BYTES: uint = 70;
+
+pub struct Part {
+    name: String,            // Content-Disposition 的 name="..."
+    filename: String,        // Content-Disposition 的 filename="..."，普通字段为空
+    content_type: String,    // 分片自己的 Content-Type，没有为空
+    data: String,            // 分片原始字节（不含头、不含前后的 CRLF）
+}
+
+// 从 Content-Type 头里取 boundary 参数；不是 multipart/form-data 或没有合法
+// boundary 时返回空串。
+pub fn boundary_of(content_type: String): String {
+    let items: Vec<String> = text.split(content_type, 59);          // ';'
+    if (items.len() == 0) {
+        vec.free(items);
+        return "";
+    }
+    let media: String = text.trim(items.get(0));
+    if (!text.equals_ignore_case(media, "multipart/form-data")) {
+        vec.free(items);
+        return "";
+    }
+
+    let boundary: String = "";
+    let index: uint = 1;
+    while (index < items.len()) {
+        let item: String = text.trim(items.get(index));
+        index = index + 1;
+        let eq: i64 = text.find(item, "=", 0);
+        if (eq <= 0) {
+            continue;
+        }
+        let key: String = text.trim(item.slice(0, eq as uint));
+        if (!text.equals_ignore_case(key, "boundary")) {
+            continue;
+        }
+        let value: String = text.trim(item.slice(eq as uint + 1, item.len()));
+        if (value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")) {
+            value = value.slice(1, value.len() - 1);
+        }
+        boundary = value;
+        break;
+    }
+    vec.free(items);
+
+    if (boundary.len() == 0 || boundary.len() > MAX_BOUNDARY_BYTES) {
+        return "";
+    }
+    // boundary 会直接拼进分隔符 `--<boundary>`：控制字符、空格混进来只会把解析搞乱。
+    let i: uint = 0;
+    while (i < boundary.len()) {
+        let byte: u8 = boundary.byte_at(i);
+        if (byte <= 32 || byte == 127) {
+            return "";
+        }
+        i = i + 1;
+    }
+    return boundary;
+}
+
+// 解析整个 multipart 请求体。成功返回所有分片（顺序与 body 里一致）。
+pub fn parse(content_type: String, body: String): Result<Vec<Part>, String> {
+    let boundary: String = boundary_of(content_type);
+    if (boundary.len() == 0) {
+        return Result<Vec<Part>, String>.Err("missing or invalid multipart boundary");
+    }
+    let delimiter: String = "--" + boundary;
+    let marker: String = "\r\n" + delimiter;
+    let parts: Vec<Part> = vec.new<Part>();
+
+    // 第一个分隔符：前面允许有 preamble，但分隔符必须在一行开头（0 或 CRLF 之后）。
+    let first: i64 = body.find(delimiter);
+    if (first < 0) {
+        vec.free(parts);
+        return Result<Vec<Part>, String>.Err("multipart boundary not found in body");
+    }
+    if (first > 0 && !(first >= 2
+            && body.byte_at(first as uint - 2) == 13
+            && body.byte_at(first as uint - 1) == 10)) {
+        vec.free(parts);
+        return Result<Vec<Part>, String>.Err("multipart boundary is not at a line start");
+    }
+
+    let cursor: uint = first as uint + delimiter.len();
+    let closing: bool = false;
+    while (!closing) {
+        // 分隔符之后：`--` 是收尾；否则是 [空白] CRLF，接着下一个分片。
+        if (cursor + 2 <= body.len()
+                && body.byte_at(cursor) == 45 && body.byte_at(cursor + 1) == 45) {
+            closing = true;
+            continue;
+        }
+        while (cursor < body.len()
+                && (body.byte_at(cursor) == 32 || body.byte_at(cursor) == 9)) {
+            cursor = cursor + 1;
+        }
+        if (cursor + 2 > body.len()
+                || body.byte_at(cursor) != 13 || body.byte_at(cursor + 1) != 10) {
+            vec.free(parts);
+            return Result<Vec<Part>, String>.Err("malformed multipart delimiter line");
+        }
+        cursor = cursor + 2;
+        if (parts.len() >= MAX_PARTS) {
+            vec.free(parts);
+            return Result<Vec<Part>, String>.Err("too many multipart fields");
+        }
+
+        // 分片头：到空行为止。
+        let tail: String = body.slice(cursor, body.len());
+        let head_end: i64 = tail.find("\r\n\r\n");
+        if (head_end < 0) {
+            vec.free(parts);
+            return Result<Vec<Part>, String>.Err("malformed multipart part headers");
+        }
+        let head: String = tail.slice(0, head_end as uint);
+        let content_start: uint = cursor + head_end as uint + 4;
+
+        // 分片数据：到下一个 "\r\n--boundary" 为止。数据里普通的 CRLF 不受影响，
+        // 只有「CRLF + --boundary」才是分界。
+        let after: String = body.slice(content_start, body.len());
+        let data_end: i64 = after.find(marker);
+        if (data_end < 0) {
+            vec.free(parts);
+            return Result<Vec<Part>, String>.Err("unterminated multipart part");
+        }
+        let data: String = after.slice(0, data_end as uint);
+        cursor = content_start + data_end as uint + 2 + delimiter.len();
+
+        let part: Part = Part { name: "", filename: "", content_type: "", data: data };
+        let lines: Vec<String> = text.split(head, 10);              // '\n'，'\r' 由 trim 收掉
+        for (let i: uint = 0; i < lines.len(); i = i + 1) {
+            let line: String = text.trim(lines.get(i));
+            let colon: i64 = text.find(line, ":", 0);
+            if (colon <= 0) {
+                continue;
+            }
+            let header_name: String = text.trim(line.slice(0, colon as uint));
+            let header_value: String = text.trim(line.slice(colon as uint + 1, line.len()));
+            if (text.equals_ignore_case(header_name, "content-disposition")) {
+                part.name = disposition_param(header_value, "name");
+                part.filename = disposition_param(header_value, "filename");
+            } else if (text.equals_ignore_case(header_name, "content-type")) {
+                part.content_type = header_value;
+            }
+        }
+        vec.free(lines);
+        vec.push(&mut parts, part);
+    }
+    return Result<Vec<Part>, String>.Ok(parts);
+}
+
+// 按字段名找第一个分片。用返回 Part + bool 太绕，调用方拿空 name 判断即可；
+// 这里提供遍历用的辅助：找不到返回 name 为空的分片。
+pub fn find_part(parts: &Vec<Part>, name: String): Part {
+    let index: uint = 0;
+    while (index < parts.len()) {
+        let part: Part = parts.get(index);
+        if (part.name == name) {
+            return part;
+        }
+        index = index + 1;
+    }
+    return Part { name: "", filename: "", content_type: "", data: "" };
+}
+
+// 从 Content-Disposition 的值里取参数：
+//   form-data; name="avatar"; filename="a.png"
+// 支持带双引号和不带引号的写法；没有返回空串。
+//
+// 按 ';' 切参数，所以带分号的 filename 会被切坏 —— 文件名只做展示，存储不用它。
+fn disposition_param(value: String, key: String): String {
+    let items: Vec<String> = text.split(value, 59);                 // ';'
+    let found: String = "";
+    let index: uint = 1;                                            // 第 0 段是 form-data
+    while (index < items.len()) {
+        let item: String = text.trim(items.get(index));
+        index = index + 1;
+        let eq: i64 = text.find(item, "=", 0);
+        if (eq <= 0) {
+            continue;
+        }
+        let name: String = text.trim(item.slice(0, eq as uint));
+        if (!text.equals_ignore_case(name, key)) {
+            continue;
+        }
+        let raw: String = text.trim(item.slice(eq as uint + 1, item.len()));
+        if (raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"")) {
+            raw = raw.slice(1, raw.len() - 1);
+        }
+        found = raw;
+        break;
+    }
+    vec.free(items);
+    return found;
+}

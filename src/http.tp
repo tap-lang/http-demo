@@ -5,8 +5,8 @@
 // tests/ 下的用例就是这么做的。
 //
 // 支持的子集：请求行 + 头部 + 按 Content-Length 计的 body；响应同理。
-// **不支持** chunked、100-continue、gzip、multipart —— 每一个都要额外的状态机，
-// 对「简单框架」来说是负担，真需要时再往上加。
+// body 上限 MAX_BODY_BYTES（4 MiB），超过直接回 413 —— 不能让一个请求把内存吃光。
+// **不支持** chunked、100-continue、gzip；multipart 由 multipart.tp 在 body 之上解析。
 //
 // 三个类型各自带 impl：Request / Response 的读写都走方法，Connection 的读循环同理。
 // 没有接收者的构造函数（new_response / plain / connect / parse_head）仍是模块函数 ——
@@ -23,6 +23,10 @@ import text;
 
 // 头部最多收这么多字节。挡住「一直发头不结束」的慢速攻击，也挡住自己写错的分隔符。
 pub const MAX_HEADER_BYTES: uint = 16384;
+
+// 请求体上限（4 MiB）。头部的 Content-Length 声明超过它就回 413，不读 body。
+// 文件上传走 multipart，文件本身的大小上限由处理函数再收紧（见 avatar.tp）。
+pub const MAX_BODY_BYTES: uint = 4 * 1024 * 1024;
 
 // 一条头，或者一个路由参数（`/users/:id` 里的 id=42）。
 // 两者的形状一样，就不为参数单独造一个类型了。
@@ -57,11 +61,13 @@ pub struct Connection {
     pending: String,
 }
 
-// 读一次请求的三种结局。用枚举而不是 Result，是因为「对端正常关闭」不是错误。
+// 读一次请求的四种结局。用枚举而不是 Result，是因为「对端正常关闭」不是错误，
+// 「body 太大」也需要和普通坏报文分开（413 而不是 400）。
 pub enum ReadOutcome {
     Ready(Request),
     Closed,
     Failed(String),
+    TooLarge,
 }
 
 // ---------------------------------------------------------------------------
@@ -405,22 +411,51 @@ impl Connection {
         if (wanted < 0) {
             return ReadOutcome.Failed("invalid Content-Length header");
         }
-        let total: uint = head_length + wanted as uint;
-        while (self.pending.len() < total) {
+        if (wanted > MAX_BODY_BYTES as i64) {
+            return ReadOutcome.TooLarge;
+        }
+
+        // pending 里头部之后可能已经带了全部或一部分 body；超出 body 的字节属于
+        // 流水线里的下一个请求，继续留在 pending。
+        let body_length: uint = wanted as uint;
+        let buffered: uint = self.pending.len() - head_length;
+        if (buffered >= body_length) {
+            request.body = self.pending.slice(head_length, head_length + body_length);
+            self.pending = self.pending.slice(head_length + body_length, self.pending.len());
+            return ReadOutcome.Ready(request);
+        }
+
+        // body 用 StringBuilder 攒。每块 4 KiB 逐次拼接是 O(n²) 的拷贝，几 MB 的
+        // 上传就能明显感觉到，而且每轮都会多留一份中间串。
+        let builder: StringBuilder = sb.with_capacity(body_length);
+        builder.append(self.pending.slice(head_length, self.pending.len()));
+        self.pending = "";
+        let received: uint = buffered;
+        while (received < body_length) {
             let chunk: Result<String, String> = read_chunk(&self.socket);
             if (is_err(chunk)) {
+                builder.free();
                 return ReadOutcome.Failed(error_text(chunk));
             }
             let piece: String = unwrap_or(chunk, "");
             if (piece.len() == 0) {
+                builder.free();
                 return ReadOutcome.Failed("connection closed in the middle of a body");
             }
-            self.pending = self.pending + piece;
+            let needed: uint = body_length - received;
+            if (piece.len() <= needed) {
+                builder.append(piece);
+                received = received + piece.len();
+            } else {
+                builder.append(piece.slice(0, needed));
+                self.pending = piece.slice(needed, piece.len());
+                received = body_length;
+            }
         }
 
-        // 4. 切走这一个请求，剩下的（流水线里的下一个）留在 pending。
-        request.body = self.pending.slice(head_length, total);
-        self.pending = self.pending.slice(total, self.pending.len());
+        // 4. body 收完，多出来的字节（流水线里的下一个请求）留在 pending。
+        request.body = builder.to_string();
+        builder.free();
         return ReadOutcome.Ready(request);
     }
 

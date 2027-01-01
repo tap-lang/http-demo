@@ -86,6 +86,14 @@ fn handle(client: Socket, app: &Router, allow_keep_alive: bool) {
                 conn.send(&response, false);
                 open = false;
             }
+            ReadOutcome.TooLarge => {
+                // 请求体超过上限：不读剩下的字节，回 413 直接关连接。
+                io.eprintf("http: request body is larger than %d bytes\n",
+                           http.MAX_BODY_BYTES as i32);
+                let response: Response = http.plain(413, "413 Payload Too Large\n");
+                conn.send(&response, false);
+                open = false;
+            }
         }
     }
     conn.close();

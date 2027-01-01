@@ -2,6 +2,9 @@
 build/
 packages/
 
+# 用户上传的头像等运行时文件
+public/uploads/
+
 .workbuddy/
 .workbuddy-ai/
 
