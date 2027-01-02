@@ -10,4 +10,4 @@ version = "0.1.0"
 mysql = { git = "https://github.com/tap-lang/tap-mysql.git", rev = "main" }
 
 #sqlite = { path = "../tap-sqlite3" }
-sqlite = { git = "https://github.com/tap-lang/tap-sqlite3.git", rev = "main" }
+sqlite = { git = "https://github.com/tap-lang/tap-sqlite3.git", rev = "master" }

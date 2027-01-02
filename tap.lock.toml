@@ -2,7 +2,12 @@
 version = 1
 
 [[package]]
-name = "process"
+name = "mysql"
 version = ""
-source = "git+https://github.com/tap-lang/tap-mysql.git#801aed1f624e9ff74e7a3ff95ce5d441e8007855"
+source = "git+https://github.com/tap-lang/tap-mysql.git#02c7be16e2144ac699f9963f5874fcaaae08b65b"
+
+[[package]]
+name = "sqlite"
+version = ""
+source = "git+https://github.com/tap-lang/tap-sqlite3.git#e748dddef08ea5d4150285b2b5d2800a4e3170f2"
 
