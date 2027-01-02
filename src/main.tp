@@ -18,11 +18,10 @@
 // auth 是登录注册 / 修改密码的处理函数，avatar 是头像上传。
 // 这个文件只负责「有哪些路由」和「每个路由干什么」。
 
-import std.env as env;
 import std.fs as fs;
 import std.parse as parse;
 import std.json as json;
-import std.vec as vec;
+import std.string as strings;
 import std.vec.Vec;
 import auth;
 import avatar;
@@ -35,12 +34,11 @@ import http.Response;
 import router;
 import router.Router;
 import server;
-import text;
 
 fn main(): i32 {
     // 本地配置：.env 不进版本控制，缺了就用默认值；进程环境变量优先于 .env。
     // 文件解析坏了直接退出 —— 配置错了比拿默认值悄悄跑起来更安全。
-    let cfg: Vec<Entry> = vec.new();
+    let cfg: Vec<Entry> = Vec.new();
     let loaded: Result<Vec<Entry>, String> = dot_env.load(".env");
     match (loaded) {
         Result.Ok(value) => {
@@ -72,7 +70,7 @@ fn main(): i32 {
         }
     }
 
-    let app: Router = router.new();
+    let app: Router = Router.new();
     app.get("/", &page_index);
     app.static("/public", &static_files);
     app.get("/health", &health);
@@ -150,7 +148,7 @@ fn safe_relative(relative: String): bool {
     if (relative.len() == 0) {
         return false;
     }
-    let parts: Vec<String> = text.split(relative, 47);             // '/'
+    let parts: Vec<String> = strings.split(relative, "/");
     let ok: bool = true;
     let index: uint = 0;
     while (index < parts.len()) {
@@ -161,7 +159,7 @@ fn safe_relative(relative: String): bool {
         }
         index = index + 1;
     }
-    vec.free(parts);
+    parts.free();
     return ok;
 }
 
@@ -178,7 +176,8 @@ fn content_type_of(relative: String): String {
     if (dot < 0) {
         return "application/octet-stream";
     }
-    let ext: String = text.to_lower(relative.slice(dot as uint + 1, relative.len()));
+    let suffix: String = relative.slice(dot as uint + 1, relative.len());
+    let ext: String = suffix.to_lower_ascii();
     if (ext == "html" || ext == "htm") { return "text/html; charset=utf-8"; }
     if (ext == "css") { return "text/css; charset=utf-8"; }
     if (ext == "js") { return "application/javascript; charset=utf-8"; }
@@ -219,10 +218,13 @@ fn show_user(request: &Request, response: &mut Response) {
         return;
     }
     let id: i64 = unwrap_or(parsed, 0);
-    let body: String = "{\"id\":" + parse.format_i64(id)
-        + ",\"name\":" + json.escape_quoted("user-" + parse.format_i64(id))
-        + ",\"active\":true}";
-    response.reply_json(200, body);
+    let builder: json.Builder = json.builder();
+    builder.begin_object();
+    builder.key("id"); builder.number_i64(id);
+    builder.key("name"); builder.string("user-" + parse.format_i64(id));
+    builder.key("active"); builder.boolean(true);
+    builder.end_object();
+    response.reply_json(200, builder.to_string());
 }
 
 fn delete_user(request: &Request, response: &mut Response) {
@@ -232,20 +234,26 @@ fn delete_user(request: &Request, response: &mut Response) {
 // query 参数示例：值里可能有 %20 / +，取出来已经是解码后的。
 fn search(request: &Request, response: &mut Response) {
     let query: String = request.query_value("q");
-    let body: String = "{\"query\":" + json.escape_quoted(query)
-        + ",\"length\":" + parse.format_i64(query.len() as i64) + "}";
-    response.reply_json(200, body);
+    let builder: json.Builder = json.builder();
+    builder.begin_object();
+    builder.key("query"); builder.string(query);
+    builder.key("length"); builder.number_i64(query.len() as i64);
+    builder.end_object();
+    response.reply_json(200, builder.to_string());
 }
 
 // POST body：Content-Length 由 http 层负责收齐（Bytes，二进制安全），这里当文本读。
 fn echo(request: &Request, response: &mut Response) {
     let content_type: String = request.header("content-type");
     let body: String = request.body_text();
-    let payload: String = "{\"method\":" + json.escape_quoted(request.method)
-        + ",\"path\":" + json.escape_quoted(request.path)
-        + ",\"content_type\":" + json.escape_quoted(content_type)
-        + ",\"body\":" + json.escape_quoted(body) + "}";
-    response.reply_json(200, payload);
+    let builder: json.Builder = json.builder();
+    builder.begin_object();
+    builder.key("method"); builder.string(request.method);
+    builder.key("path"); builder.string(request.path);
+    builder.key("content_type"); builder.string(content_type);
+    builder.key("body"); builder.string(body);
+    builder.end_object();
+    response.reply_json(200, builder.to_string());
 }
 
 fn legacy_redirect(request: &Request, response: &mut Response) {

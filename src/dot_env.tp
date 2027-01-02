@@ -25,7 +25,6 @@ import std.fs as fs;
 import std.string as strings;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
-import std.vec as vec;
 import std.vec.Vec;
 
 // 一条 KEY=VALUE。空 name 表示「这一行没产出条目」（空行 / 注释），调用方跳过。
@@ -37,7 +36,7 @@ pub struct Entry {
 // 读取并解析 .env。文件不存在返回空表 —— .env 是可选配置，缺了不算错误；
 // 存在但某一行解析失败才返回 Err（带行号）。
 pub fn load(path: String): Result<Vec<Entry>, String> {
-    let entries: Vec<Entry> = vec.new();
+    let entries: Vec<Entry> = Vec.new();
     if (!fs.exists(path)) {
         return Result<Vec<Entry>, String>.Ok(entries);
     }

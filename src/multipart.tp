@@ -10,13 +10,12 @@
 // 字节处理：body 和分片数据都是 std.bytes.Bytes（任意二进制，不假设是文本）；
 // 只有分片头那几行是文本，才转成 String 解析。查找分隔符直接在 &[u8] 切片上扫。
 
-import std.vec as vec;
 import std.vec.Vec;
 import std.bytes as bytes;
 import std.bytes.Bytes;
+import std.string as strings;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
-import text;
 
 // 一个分片最多 16 个：头像上传只需要 1 个，多出来的字段要么是攻击，要么是用法不对。
 pub const MAX_PARTS: uint = 16;
@@ -34,38 +33,42 @@ pub struct Part {
 // 从 Content-Type 头里取 boundary 参数；不是 multipart/form-data 或没有合法
 // boundary 时返回空串。
 pub fn boundary_of(content_type: String): String {
-    let items: Vec<String> = text.split(content_type, 59);          // ';'
+    let items: Vec<String> = strings.split(content_type, ";");
     if (items.len() == 0) {
-        vec.free(items);
+        items.free();
         return "";
     }
-    let media: String = text.trim(items.get(0));
-    if (!text.equals_ignore_case(media, "multipart/form-data")) {
-        vec.free(items);
+    let raw_media: String = items.get(0);
+    let media: String = raw_media.trim();
+    if (!strings.equals_ignore_case(media, "multipart/form-data")) {
+        items.free();
         return "";
     }
 
     let boundary: String = "";
     let index: uint = 1;
     while (index < items.len()) {
-        let item: String = text.trim(items.get(index));
+        let raw_item: String = items.get(index);
+        let item: String = raw_item.trim();
         index = index + 1;
-        let eq: i64 = text.find(item, "=", 0);
+        let eq: i64 = item.find("=");
         if (eq <= 0) {
             continue;
         }
-        let key: String = text.trim(item.slice(0, eq as uint));
-        if (!text.equals_ignore_case(key, "boundary")) {
+        let raw_key: String = item.slice(0, eq as uint);
+        let key: String = raw_key.trim();
+        if (!strings.equals_ignore_case(key, "boundary")) {
             continue;
         }
-        let value: String = text.trim(item.slice(eq as uint + 1, item.len()));
+        let raw_value: String = item.slice(eq as uint + 1, item.len());
+        let value: String = raw_value.trim();
         if (value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")) {
             value = value.slice(1, value.len() - 1);
         }
         boundary = value;
         break;
     }
-    vec.free(items);
+    items.free();
 
     if (boundary.len() == 0 || boundary.len() > MAX_BOUNDARY_BYTES) {
         return "";
@@ -90,18 +93,18 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
     }
     let delimiter: String = "--" + boundary;
     let marker: String = "\r\n" + delimiter;
-    let raw: &[u8] = bytes.as_slice(body);
-    let parts: Vec<Part> = vec.new<Part>();
+    let raw: &[u8] = body.as_slice();
+    let parts: Vec<Part> = Vec.new();
 
     // 第一个分隔符：前面允许有 preamble，但分隔符必须在一行开头（0 或 CRLF 之后）。
     let first: i64 = find_bytes(raw, delimiter, 0);
     if (first < 0) {
-        vec.free(parts);
+        parts.free();
         return Result<Vec<Part>, String>.Err("multipart boundary not found in body");
     }
     let first_at: uint = first as uint;
     if (first_at > 0 && !(first_at >= 2 && raw[first_at - 2] == 13 && raw[first_at - 1] == 10)) {
-        vec.free(parts);
+        parts.free();
         return Result<Vec<Part>, String>.Err("multipart boundary is not at a line start");
     }
 
@@ -117,19 +120,19 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
             cursor = cursor + 1;
         }
         if (cursor + 2 > raw.len() || raw[cursor] != 13 || raw[cursor + 1] != 10) {
-            vec.free(parts);
+            parts.free();
             return Result<Vec<Part>, String>.Err("malformed multipart delimiter line");
         }
         cursor = cursor + 2;
         if (parts.len() >= MAX_PARTS) {
-            vec.free(parts);
+            parts.free();
             return Result<Vec<Part>, String>.Err("too many multipart fields");
         }
 
         // 分片头：到空行为止（头部是 ASCII 文本，转成 String 再解析）。
         let head_end: i64 = find_bytes(raw, "\r\n\r\n", cursor);
         if (head_end < 0) {
-            vec.free(parts);
+            parts.free();
             return Result<Vec<Part>, String>.Err("malformed multipart part headers");
         }
         let head: String = range_to_string(raw, cursor, head_end as uint);
@@ -139,42 +142,45 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
         // 只有「CRLF + --boundary」才是分界。
         let data_end: i64 = find_bytes(raw, marker, content_start);
         if (data_end < 0) {
-            vec.free(parts);
+            parts.free();
             return Result<Vec<Part>, String>.Err("unterminated multipart part");
         }
         let data: Bytes = slice_bytes(raw, content_start, data_end as uint);
         cursor = data_end as uint + 2 + delimiter.len();
 
         let part: Part = Part { name: "", filename: "", content_type: "", data: data };
-        let lines: Vec<String> = text.split(head, 10);              // '\n'，'\r' 由 trim 收掉
+        let lines: Vec<String> = strings.split(head, "\n");          // '\r' 由 trim 收掉
         for (let i: uint = 0; i < lines.len(); i = i + 1) {
-            let line: String = text.trim(lines.get(i));
-            let colon: i64 = text.find(line, ":", 0);
+            let raw_line: String = lines.get(i);
+            let line: String = raw_line.trim();
+            let colon: i64 = line.find(":");
             if (colon <= 0) {
                 continue;
             }
-            let header_name: String = text.trim(line.slice(0, colon as uint));
-            let header_value: String = text.trim(line.slice(colon as uint + 1, line.len()));
-            if (text.equals_ignore_case(header_name, "content-disposition")) {
+            let raw_name: String = line.slice(0, colon as uint);
+            let header_name: String = raw_name.trim();
+            let raw_value: String = line.slice(colon as uint + 1, line.len());
+            let header_value: String = raw_value.trim();
+            if (strings.equals_ignore_case(header_name, "content-disposition")) {
                 part.name = disposition_param(header_value, "name");
                 part.filename = disposition_param(header_value, "filename");
-            } else if (text.equals_ignore_case(header_name, "content-type")) {
+            } else if (strings.equals_ignore_case(header_name, "content-type")) {
                 part.content_type = header_value;
             }
         }
-        vec.free(lines);
-        vec.push(&mut parts, part);
+        lines.free();
+        parts.push(part);
     }
     return Result<Vec<Part>, String>.Ok(parts);
 }
 
 // 按字段名找第一个分片，返回下标；找不到返回 -1。
 // 不返回 Part 本身：data 是 Bytes（拥有型缓冲区，不可 Copy），调用方拿
-// vec.get_ref(&parts, index) 的引用用。
+// parts.get_ref(index) 的引用用。
 pub fn find_part(parts: &Vec<Part>, name: String): i64 {
     let index: uint = 0;
     while (index < parts.len()) {
-        let part: &Part = vec.get_ref(parts, index);
+        let part: &Part = parts.get_ref(index);
         if (part.name == name) {
             return index as i64;
         }
@@ -217,7 +223,7 @@ fn slice_bytes(source: &[u8], start: uint, end: uint): Bytes {
     let out: Bytes = bytes.with_capacity(end - start);
     let index: uint = start;
     while (index < end) {
-        bytes.push(&mut out, source[index]);
+        out.push(source[index]);
         index = index + 1;
     }
     return out;
@@ -228,11 +234,11 @@ fn range_to_string(source: &[u8], start: uint, end: uint): String {
     let builder: StringBuilder = sb.with_capacity(end - start);
     let index: uint = start;
     while (index < end) {
-        sb.append_byte(&mut builder, source[index]);
+        builder.append_byte(source[index]);
         index = index + 1;
     }
-    let out: String = sb.to_string(&builder);
-    sb.free(builder);
+    let out: String = builder.to_string();
+    builder.free();
     return out;
 }
 
@@ -242,27 +248,31 @@ fn range_to_string(source: &[u8], start: uint, end: uint): String {
 //
 // 按 ';' 切参数，所以带分号的 filename 会被切坏 —— 文件名只做展示，存储不用它。
 fn disposition_param(value: String, key: String): String {
-    let items: Vec<String> = text.split(value, 59);                 // ';'
+    let items: Vec<String> = strings.split(value, ";");
     let found: String = "";
     let index: uint = 1;                                            // 第 0 段是 form-data
     while (index < items.len()) {
-        let item: String = text.trim(items.get(index));
+        let raw_item: String = items.get(index);
+        let item: String = raw_item.trim();
         index = index + 1;
-        let eq: i64 = text.find(item, "=", 0);
+        let eq: i64 = item.find("=");
         if (eq <= 0) {
             continue;
         }
-        let name: String = text.trim(item.slice(0, eq as uint));
-        if (!text.equals_ignore_case(name, key)) {
+        let raw_name: String = item.slice(0, eq as uint);
+        let name: String = raw_name.trim();
+        if (!strings.equals_ignore_case(name, key)) {
             continue;
         }
-        let raw: String = text.trim(item.slice(eq as uint + 1, item.len()));
+        let raw_value: String = item.slice(eq as uint + 1, item.len());
+        let raw: String = raw_value.trim();
         if (raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"")) {
-            raw = raw.slice(1, raw.len() - 1);
+            found = raw.slice(1, raw.len() - 1);
+        } else {
+            found = raw;
         }
-        found = raw;
         break;
     }
-    vec.free(items);
+    items.free();
     return found;
 }

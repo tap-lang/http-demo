@@ -6,7 +6,6 @@
 import std.fs as fs;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
-import std.vec as vec;
 import std.vec.Vec;
 import dot_env;
 import dot_env.Entry;
@@ -14,7 +13,7 @@ import lib;
 import lib.Case;
 
 fn main(): i32 {
-    let c: Case = lib.case();
+    let c: Case = Case.new();
 
     // ---- 正常解析：裸值 / 引号 / 转义 / export / 注释 / 空行 / CRLF ----
     let sample: String = "# 数据库配置\n" +
@@ -30,7 +29,7 @@ fn main(): i32 {
     fs.write_text(".env.test", sample);
 
     let loaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let entries: Vec<Entry> = vec.new();
+    let entries: Vec<Entry> = Vec.new();
     match (loaded) {
         Result.Ok(value) => {
             entries = value;
@@ -60,7 +59,7 @@ fn main(): i32 {
     c.expect_string(dot_env.lookup(&entries, "NO_SUCH", "fallback"), "fallback",
                           "lookup 找不到时给 fallback");
 
-    vec.free(entries);
+    entries.free();
     fs.remove(".env.test");
 
     // ---- lookup 的进程环境优先 ----
@@ -68,7 +67,7 @@ fn main(): i32 {
     // 没设时走文件值 —— 两个分支都验一遍优先级逻辑。
     fs.write_text(".env.test", "DBG_MARKER=from-file\n");
     let reloaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let again: Vec<Entry> = vec.new();
+    let again: Vec<Entry> = Vec.new();
     match (reloaded) {
         Result.Ok(value) => {
             again = value;
@@ -83,12 +82,12 @@ fn main(): i32 {
     if (marker != "from-file" && marker != "from-env") {
         c.fail("DBG_MARKER 取到意外值: " + marker);
     }
-    vec.free(again);
+    again.free();
     fs.remove(".env.test");
 
     // ---- 文件不存在：可选配置，返回空表而不是错误 ----
     let missing: Result<Vec<Entry>, String> = dot_env.load(".env.not-exists");
-    let none: Vec<Entry> = vec.new();
+    let none: Vec<Entry> = Vec.new();
     match (missing) {
         Result.Ok(value) => {
             none = value;
@@ -99,7 +98,7 @@ fn main(): i32 {
         }
     }
     c.expect_i32(none.len() as i32, 0, "文件不存在得到空表");
-    vec.free(none);
+    none.free();
 
     // ---- BOM：记事本存的 UTF-8 带 BOM，第一行 KEY 不能被脏字节弄挂 ----
     let with_bom: StringBuilder = sb.new();
@@ -110,7 +109,7 @@ fn main(): i32 {
     fs.write_text(".env.test", with_bom.to_string());
     with_bom.free();
     let bom_loaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let bom_entries: Vec<Entry> = vec.new();
+    let bom_entries: Vec<Entry> = Vec.new();
     match (bom_loaded) {
         Result.Ok(value) => {
             bom_entries = value;
@@ -122,7 +121,7 @@ fn main(): i32 {
         }
     }
     c.expect_string(dot_env.lookup(&bom_entries, "BOM_KEY", ""), "bom", "BOM 被剥掉");
-    vec.free(bom_entries);
+    bom_entries.free();
     fs.remove(".env.test");
 
     // ---- 错误路径：格式错误返回带行号的 Err ----

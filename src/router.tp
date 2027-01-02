@@ -11,7 +11,7 @@
 // 处理函数用**函数指针**而不是字符串名字：tap 支持 `*fn(...)`，`&handler` 就能拿到
 // 地址，签名在编译期就校验 —— 用名字查表的话，拼错了要等运行期才发现。
 
-import std.vec as vec;
+import std.string as strings;
 import std.vec.Vec;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
@@ -19,7 +19,6 @@ import http;
 import http.Request;
 import http.Response;
 import http.Header;
-import text;
 
 // 处理函数：读请求、写响应。没有返回值 —— 状态码和 body 都在 response 里。
 pub struct Route {
@@ -50,25 +49,22 @@ pub struct Router {
     statics: Vec<StaticMount>,
 }
 
-// 空路由表。没有接收者，所以只能当模块函数调（`Router.new()` 这条语法还没有）。
-pub fn new(): Router {
-    let routes: Vec<Route> = vec.new<Route>();
-    let statics: Vec<StaticMount> = vec.new<StaticMount>();
-    return Router { routes: routes, statics: statics };
-}
-
 impl Router {
+    // 空的注册表。关联函数写法：`let app: Router = Router.new();`。
+    pub fn new(): Router {
+        return Router { routes: Vec.new(), statics: Vec.new() };
+    }
+
     // 注册一条路由。method 传 "*" 表示任意方法。
     pub fn add(&mut self, method: String, pattern: String,
                handler: *fn(&Request, &mut Response)) {
-        vec.push(&mut self.routes,
-                 Route { method: method, pattern: pattern, handler: handler });
+        self.routes.push(Route { method: method, pattern: pattern, handler: handler });
     }
 
     // 挂载一个静态目录前缀：prefix（不带尾斜杠）本身和其下的 GET 请求都交给 handler，
     // 剩余路径放进 request.param("path")。普通路由优先匹配，都没命中才轮到静态挂载。
     pub fn static(&mut self, prefix: String, handler: *fn(&Request, &mut Response)) {
-        vec.push(&mut self.statics, StaticMount { prefix: prefix, handler: handler });
+        self.statics.push(StaticMount { prefix: prefix, handler: handler });
     }
 
     pub fn get(&mut self, pattern: String, handler: *fn(&Request, &mut Response)) {
@@ -89,7 +85,7 @@ impl Router {
 
     // 注册了多少条路由。
     pub fn count(&self): uint {
-        return vec.len(&self.routes);
+        return self.routes.len();
     }
 
     // 找出第一条匹配的路由并调用处理函数；都不匹配时写 404 / 405。
@@ -99,19 +95,19 @@ impl Router {
     pub fn dispatch(&self, request: &mut Request, response: &mut Response) {
         let routes: &Vec<Route> = &self.routes;
         let path_matched: bool = false;
-        let allowed: Vec<String> = vec.new<String>();
+        let allowed: Vec<String> = Vec.new();
 
         for (let i: uint = 0; i < routes.len(); i = i + 1) {
             let route: Route = routes.get(i);
-            let params: Vec<Header> = vec.new<Header>();
+            let params: Vec<Header> = Vec.new();
             if (!route.matches(request.path, &mut params)) {
-                vec.free(params);
+                params.free();
                 continue;
             }
-            if (route.method != "*" && !text.equals_ignore_case(route.method, request.method)) {
+            if (route.method != "*" && !strings.equals_ignore_case(route.method, request.method)) {
                 path_matched = true;
                 allowed.push(route.method);
-                vec.free(params);
+                params.free();
                 continue;
             }
 
@@ -156,13 +152,13 @@ impl Router {
             if (!matched) {
                 continue;
             }
-            if (!text.equals_ignore_case(request.method, "GET")) {
+            if (!strings.equals_ignore_case(request.method, "GET")) {
                 response.set_header("Allow", "GET");
                 response.reply_plain(405, "405 Method Not Allowed\n");
                 return true;
             }
-            let params: Vec<Header> = vec.new<Header>();
-            vec.push(&mut params, Header { name: "path", value: rest });
+            let params: Vec<Header> = Vec.new();
+            params.push(Header { name: "path", value: rest });
             request.params = params;
             let handler: *fn(&Request, &mut Response) = mount.handler;
             handler(request, response);
@@ -178,11 +174,11 @@ impl Router {
 // 逐字节比对，段数必须相等（尾斜杠算一段，`/a` 与 `/a/` 不同）。
 // 纯函数，两个输入都是 String，挂在哪个类型上都不自然，所以留作模块函数。
 pub fn match_path(pattern: String, path: String, params: &mut Vec<Header>): bool {
-    let pattern_parts: Vec<String> = text.split(pattern, 47);      // '/'
-    let path_parts: Vec<String> = text.split(path, 47);
+    let pattern_parts: Vec<String> = strings.split(pattern, "/");
+    let path_parts: Vec<String> = strings.split(path, "/");
     if (pattern_parts.len() != path_parts.len()) {
-        vec.free(pattern_parts);
-        vec.free(path_parts);
+        pattern_parts.free();
+        path_parts.free();
         return false;
     }
 
@@ -191,14 +187,14 @@ pub fn match_path(pattern: String, path: String, params: &mut Vec<Header>): bool
         let expected: String = pattern_parts.get(i);
         let actual: String = path_parts.get(i);
         if (expected.len() > 1 && expected.byte_at(0) == 58) {      // ":name"
-            vec.push(params, Header { name: expected.slice(1, expected.len()), value: actual });
+            params.push(Header { name: expected.slice(1, expected.len()), value: actual });
         } else if (expected != actual) {
             matched = false;
             break;
         }
     }
-    vec.free(pattern_parts);
-    vec.free(path_parts);
+    pattern_parts.free();
+    path_parts.free();
     return matched;
 }
 

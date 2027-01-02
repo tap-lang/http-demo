@@ -6,7 +6,6 @@ import multipart;
 import multipart.Part;
 import std.bytes as bytes;
 import std.bytes.Bytes;
-import std.vec as vec;
 import std.vec.Vec;
 import lib;
 import lib.Case;
@@ -27,11 +26,11 @@ fn parse_body(content_type: String, body: String): Result<Vec<Part>, String> {
 }
 
 fn text_of(data: &Bytes): String {
-    return bytes.to_string(data);
+    return data.to_string();
 }
 
 fn main(): i32 {
-    let c: Case = lib.case();
+    let c: Case = Case.new();
 
     // ---- boundary 提取 ----
     c.expect_string(multipart.boundary_of("multipart/form-data; boundary=abc"), "abc",
@@ -54,7 +53,7 @@ fn main(): i32 {
     match (one) {
         Result.Ok(parts) => {
             c.expect_i32(parts.len() as i32, 1, "一个分片");
-            let part: &Part = vec.get_ref(&parts, 0);
+            let part: &Part = parts.get_ref(0);
             c.expect_string(part.name, "avatar", "name");
             c.expect_string(part.filename, "a.png", "filename");
             c.expect_string(part.content_type, "image/png", "分片 Content-Type");
@@ -83,12 +82,12 @@ fn main(): i32 {
     match (two) {
         Result.Ok(parts) => {
             c.expect_i32(parts.len() as i32, 2, "两个分片");
-            let title: &Part = vec.get_ref(&parts, 0);
+            let title: &Part = parts.get_ref(0);
             c.expect_string(title.name, "title", "不带引号的 name");
             c.expect_string(title.filename, "", "普通字段没有 filename");
             c.expect_string(title.content_type, "", "普通字段没有分片 Content-Type");
             c.expect_string(text_of(&title.data), "hello", "普通字段的值");
-            let file: &Part = vec.get_ref(&parts, 1);
+            let file: &Part = parts.get_ref(1);
             c.expect_string(file.name, "avatar", "文件字段 name");
             c.expect_string(file.filename, "中文 名.png", "文件名原样保留（含空格和中文）");
             c.expect_string(text_of(&file.data), data, "数据里的 CRLF 不受影响");
@@ -108,8 +107,8 @@ fn main(): i32 {
     match (empty) {
         Result.Ok(parts) => {
             c.expect_i32(parts.len() as i32, 1, "空数据分片");
-            let part: &Part = vec.get_ref(&parts, 0);
-            c.expect_i32(bytes.len(&part.data) as i32, 0, "空数据");
+            let part: &Part = parts.get_ref(0);
+            c.expect_i32(part.data.len() as i32, 0, "空数据");
         }
         Result.Err(reason) => {
             c.fail("空数据分片解析失败: " + reason);

@@ -59,7 +59,7 @@ pub fn serve(host: String, port: u16, app: Router, keep_alive: bool): i32 {
 // 浏览器这类客户端最喜欢开一条连接放着不发，后面所有人就都排队了。
 // 要做成真正的 keep-alive，得先给 std.net 加 SO_RCVTIMEO 或非阻塞 + 事件循环。
 fn handle(client: Socket, app: &Router, allow_keep_alive: bool) {
-    let conn: Connection = http.connect(client);
+    let conn: Connection = Connection.new(client);
     let open: bool = true;
 
     while (open) {
@@ -68,7 +68,7 @@ fn handle(client: Socket, app: &Router, allow_keep_alive: bool) {
             ReadOutcome.Ready(incoming) => {
                 let request: Request = incoming;
                 let keep_alive: bool = allow_keep_alive && request.wants_keep_alive();
-                let response: Response = http.new_response(200);
+                let response: Response = Response.new(200);
 
                 app.dispatch(&mut request, &mut response);
 

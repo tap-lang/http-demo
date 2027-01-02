@@ -9,21 +9,23 @@
 //
 // 头像上传在 avatar.tp（POST /api/avatar）；这里只负责把 user.avatar 带进 user_json。
 //
-// 密码存储：`user.password` 存 `salt$SHA2(salt:password, 256)` 的十六进制文本，盐
-// 是 16 位随机十六进制（MySQL 的 UUID()+RAND() 派生）。哈希在 MySQL 里算 —— tap
-// 没有密码学库，自己实现 SHA-256 对演示项目不划算。校验时把存下来的盐取出来重算
-// 一遍比对；登录失败统一报 "invalid username or password"，不区分用户不存在还是
-// 密码错，避免枚举用户名。
+// 密码存储：`user.password` 存 `salt$SHA-256(salt:password)` 的十六进制文本，盐
+// 是 16 位随机十六进制（std.random.secure_hex(8)），哈希和比对都在本地用
+// std.sha256 算，不再为了哈希去数据库绕一圈。校验时把存下来的盐取出来重算一遍
+// 比对；登录失败统一报 "invalid username or password"，不区分用户不存在还是密码错，
+// 避免枚举用户名。
 //
 // 会话：登录成功生成随机 token 写进 session 表，浏览器只拿 HttpOnly cookie。
-// 登出删行；过期判断用数据库的 NOW()（s.expires_at > NOW()），不依赖本机时钟。
+// 登出删行；过期判断用数据库的 NOW()（s.expires_at > NOW()），依赖数据库时钟。
 //
 // 演示级边界：这是给 http-demo 看的完整流程，不是生产级认证 —— 没做登录限流 /
 // 锁定、CSRF token、密码强度策略，SQL 走 escape 拼接而非预处理语句（见 db.tp）。
 
 import std.json as json;
 import std.parse as parse;
-import std.vec as vec;
+import std.random as random;
+import std.sha256 as sha256;
+import std.string as strings;
 import std.vec.Vec;
 import db;
 import http;
@@ -31,7 +33,6 @@ import http.Request;
 import http.Response;
 import mysql.mysql.Conn;
 import mysql.mysql.ResultSet;
-import text;
 
 const SESSION_COOKIE: String = "sid";
 const SESSION_MAX_AGE: i64 = 604800;                 // 7 天，和 issue_session 的 INTERVAL 7 DAY 对齐
@@ -41,10 +42,22 @@ const SESSION_MAX_AGE: i64 = 604800;                 // 7 天，和 issue_sessio
 // ---------------------------------------------------------------------------
 
 pub fn register(request: &Request, response: &mut Response) {
-    let body: String = request.body_text();
-    let username: String = json_string(body, "username").trim();
-    let password: String = json_string(body, "password");
+    let parsed: Result<json.Document, String> = json.parse(request.body_text());
+    match (parsed) {
+        Result.Ok(doc) => {
+            let raw_username: String = json_field(&doc, "username");
+            let username: String = raw_username.trim();
+            let password: String = json_field(&doc, "password");
+            json.free(doc);
+            register_account(response, username, password);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 400, "invalid JSON: " + reason);
+        }
+    }
+}
 
+fn register_account(response: &mut Response, username: String, password: String) {
     if (username.char_count() < 2 || username.char_count() > 50) {
         reply_error(response, 400, "username must be 2-50 characters");
         return;
@@ -70,9 +83,22 @@ pub fn register(request: &Request, response: &mut Response) {
 }
 
 pub fn login(request: &Request, response: &mut Response) {
-    let body: String = request.body_text();
-    let username: String = json_string(body, "username").trim();
-    let password: String = json_string(body, "password");
+    let parsed: Result<json.Document, String> = json.parse(request.body_text());
+    match (parsed) {
+        Result.Ok(doc) => {
+            let raw_username: String = json_field(&doc, "username");
+            let username: String = raw_username.trim();
+            let password: String = json_field(&doc, "password");
+            json.free(doc);
+            login_account(response, username, password);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 400, "invalid JSON: " + reason);
+        }
+    }
+}
+
+fn login_account(response: &mut Response, username: String, password: String) {
     if (username.len() == 0 || password.len() == 0) {
         reply_error(response, 400, "username and password are required");
         return;
@@ -166,9 +192,22 @@ pub fn change_password(request: &Request, response: &mut Response) {
         reply_error(response, 401, "not logged in");
         return;
     }
-    let body: String = request.body_text();
-    let old_password: String = json_string(body, "old_password");
-    let new_password: String = json_string(body, "new_password");
+    let parsed: Result<json.Document, String> = json.parse(request.body_text());
+    match (parsed) {
+        Result.Ok(doc) => {
+            let old_password: String = json_field(&doc, "old_password");
+            let new_password: String = json_field(&doc, "new_password");
+            json.free(doc);
+            change_password_account(response, token, old_password, new_password);
+        }
+        Result.Err(reason) => {
+            reply_error(response, 400, "invalid JSON: " + reason);
+        }
+    }
+}
+
+fn change_password_account(response: &mut Response, token: String,
+                           old_password: String, new_password: String) {
     if (old_password.len() == 0 || new_password.len() == 0) {
         reply_error(response, 400, "old_password and new_password are required");
         return;
@@ -225,30 +264,13 @@ fn create_user(conn: &Conn, response: &mut Response, username: String, password:
         }
     }
 
-    // 盐在 MySQL 侧生成：UUID()+RAND() 取 SHA2 的前 16 位十六进制。
-    let salt_result: Result<String, String> = first_cell(conn,
-        "SELECT SUBSTRING(SHA2(CONCAT(UUID(), RAND(), NOW()), 256), 1, 16)");
-    let salt: String = "";
-    match (salt_result) {
-        Result.Ok(value) => {
-            salt = value;
-        }
-        Result.Err(reason) => {
-            reply_error(response, 500, "cannot generate salt: " + reason);
-            return;
-        }
-    }
-    if (salt.len() == 0) {
-        reply_error(response, 500, "cannot generate salt");
-        return;
-    }
-
-    let escaped_salt: String = db.escape(salt);
-    let escaped_password: String = db.escape(password);
-    // password 列存 `salt$hash`：哈希和盐在一条 SQL 里由 MySQL 算好。
+    // 盐和哈希都在本地算：secure_hex(8) 得到 16 位十六进制盐，SHA-256 走 std.sha256。
+    let salt: String = random.secure_hex(8);
+    let hash: String = sha256.hash_text(salt + ":" + password);
+    let stored: String = salt + "$" + hash;
+    // password 列存 `salt$hash`，和旧数据（MySQL SHA2 生成）格式保持一致。
     let sql: String = "INSERT INTO `user` (username, password, role) VALUES ('"
-        + escaped_name + "', CONCAT('" + escaped_salt + "', '$', SHA2(CONCAT('"
-        + escaped_salt + "', ':', '" + escaped_password + "'), 256)), 'user')";
+        + escaped_name + "', '" + db.escape(stored) + "', 'user')";
     let inserted: Result<u64, String> = conn.exec(sql);
     match (inserted) {
         Result.Ok(value) => {
@@ -286,18 +308,7 @@ fn attempt_login(conn: &Conn, response: &mut Response, username: String, passwor
                     let avatar: String = rows.get_string(4);
 
                     // stored = salt$hash：把盐取出来用同样的公式重算一遍比对。
-                    let verified: Result<bool, String> = verify_password(conn, stored, password);
-                    let matches: bool = false;
-                    match (verified) {
-                        Result.Ok(value) => {
-                            matches = value;
-                        }
-                        Result.Err(reason) => {
-                            reply_error(response, 500, "query failed: " + reason);
-                            return;
-                        }
-                    }
-                    if (!matches) {
+                    if (!verify_password(stored, password)) {
                         reply_error(response, 401, "invalid username or password");
                         return;
                     }
@@ -336,47 +347,19 @@ fn do_change_password(conn: &Conn, response: &mut Response, token: String,
                     let stored: String = rows.get_string(3);
                     let avatar: String = rows.get_string(4);
 
-                    let verified: Result<bool, String> = verify_password(conn, stored, old_password);
-                    let matches: bool = false;
-                    match (verified) {
-                        Result.Ok(value) => {
-                            matches = value;
-                        }
-                        Result.Err(reason) => {
-                            reply_error(response, 500, "query failed: " + reason);
-                            return;
-                        }
-                    }
-                    if (!matches) {
+                    if (!verify_password(stored, old_password)) {
                         reply_error(response, 400, "current password is incorrect");
                         return;
                     }
 
-                    // 新盐 + 新哈希，和注册用同一套公式。
-                    let salt_result: Result<String, String> = first_cell(conn,
-                        "SELECT SUBSTRING(SHA2(CONCAT(UUID(), RAND(), NOW()), 256), 1, 16)");
-                    let salt: String = "";
-                    match (salt_result) {
-                        Result.Ok(value) => {
-                            salt = value;
-                        }
-                        Result.Err(reason) => {
-                            reply_error(response, 500, "cannot generate salt: " + reason);
-                            return;
-                        }
-                    }
-                    if (salt.len() == 0) {
-                        reply_error(response, 500, "cannot generate salt");
-                        return;
-                    }
-
-                    let escaped_salt: String = db.escape(salt);
+                    // 新盐 + 新哈希，和注册用同一套公式（本地 SHA-256）。
+                    let salt: String = random.secure_hex(8);
+                    let hash: String = sha256.hash_text(salt + ":" + new_password);
+                    let new_stored: String = salt + "$" + hash;
                     let id_text: String = parse.format_i64(id);
                     let updated: Result<u64, String> = conn.exec(
-                        "UPDATE `user` SET password = CONCAT('" + escaped_salt
-                        + "', '$', SHA2(CONCAT('" + escaped_salt + "', ':', '"
-                        + db.escape(new_password) + "'), 256)), update_time = NOW() WHERE id = "
-                        + id_text);
+                        "UPDATE `user` SET password = '" + db.escape(new_stored)
+                        + "', update_time = NOW() WHERE id = " + id_text);
                     match (updated) {
                         Result.Ok(value) => {}
                         Result.Err(reason) => {
@@ -408,22 +391,8 @@ fn do_change_password(conn: &Conn, response: &mut Response, token: String,
 
 fn issue_session(conn: &Conn, response: &mut Response, id: i64, username: String,
                  role: String, avatar: String) {
-    let token_result: Result<String, String> = first_cell(conn,
-        "SELECT SHA2(CONCAT(UUID(), RAND(), NOW()), 256)");
-    let token: String = "";
-    match (token_result) {
-        Result.Ok(value) => {
-            token = value;
-        }
-        Result.Err(reason) => {
-            reply_error(response, 500, "cannot create session: " + reason);
-            return;
-        }
-    }
-    if (token.len() == 0) {
-        reply_error(response, 500, "cannot create session");
-        return;
-    }
+    // 32 字节操作系统安全随机 → 64 位十六进制 token（和 session.token varchar(64) 对齐）。
+    let token: String = random.secure_hex(32);
 
     // 顺手清掉过期会话：没有定时任务，登录时扫一遍最省事。
     let cleaned: Result<u64, String> = conn.exec("DELETE FROM `session` WHERE expires_at < NOW()");
@@ -463,8 +432,12 @@ fn issue_session(conn: &Conn, response: &mut Response, id: i64, username: String
 // ---------------------------------------------------------------------------
 
 fn reply_error(response: &mut Response, status: i32, message: String) {
-    response.reply_json(status,
-        "{\"ok\":false,\"error\":" + json.escape_quoted(message) + "}");
+    let builder: json.Builder = json.builder();
+    builder.begin_object();
+    builder.key("ok"); builder.boolean(false);
+    builder.key("error"); builder.string(message);
+    builder.end_object();
+    response.reply_json(status, builder.to_string());
 }
 
 // 用户的 JSON 形态（登录、注册、/api/me、上传头像共用）。avatar 传数据库里的相对
@@ -474,10 +447,14 @@ pub fn user_json(id: u64, username: String, role: String, avatar: String): Strin
     if (avatar.len() > 0) {
         avatar_url = "/public/" + avatar;
     }
-    return "{\"id\":" + parse.format_i64(id as i64)
-        + ",\"username\":" + json.escape_quoted(username)
-        + ",\"role\":" + json.escape_quoted(role)
-        + ",\"avatar\":" + json.escape_quoted(avatar_url) + "}";
+    let builder: json.Builder = json.builder();
+    builder.begin_object();
+    builder.key("id"); builder.number_i64(id as i64);
+    builder.key("username"); builder.string(username);
+    builder.key("role"); builder.string(role);
+    builder.key("avatar"); builder.string(avatar_url);
+    builder.end_object();
+    return builder.to_string();
 }
 
 // 当前请求带的会话 token（没有 cookie 返回空串）。avatar.tp 也要用它认人。
@@ -485,50 +462,17 @@ pub fn session_token(request: &Request): String {
     return cookie_value(request, SESSION_COOKIE);
 }
 
-// 校验明文密码是否匹配 `salt$hash` 存储格式：取盐重算 SHA2(salt:password, 256) 比对。
+// 校验明文密码是否匹配 `salt$hash` 存储格式：取盐重算 SHA-256(salt:password) 比对。
 // 登录和修改密码共用。
-fn verify_password(conn: &Conn, stored: String, password: String): Result<bool, String> {
+fn verify_password(stored: String, password: String): bool {
     let sep: i64 = stored.find("$");
     if (sep <= 0) {
-        return Result<bool, String>.Ok(false);
+        return false;
     }
     let salt: String = stored.slice(0, sep as uint);
     let expected_hash: String = stored.slice(sep as uint + 1, stored.len());
-    let computed: Result<String, String> = first_cell(conn,
-        "SELECT SHA2(CONCAT('" + db.escape(salt) + "', ':', '"
-        + db.escape(password) + "'), 256)");
-    match (computed) {
-        Result.Ok(value) => {
-            return Result<bool, String>.Ok(value == expected_hash);
-        }
-        Result.Err(reason) => {
-            return Result<bool, String>.Err(reason);
-        }
-    }
-}
-
-// 取结果集第一行第一列文本；没有行返回空串，出错返回 Err。
-fn first_cell(conn: &Conn, sql: String): Result<String, String> {
-    let queried: Result<ResultSet, String> = conn.query(sql);
-    match (queried) {
-        Result.Ok(rows) => {
-            let more: Result<bool, String> = rows.next();
-            match (more) {
-                Result.Ok(has) => {
-                    if (!has) {
-                        return Result<String, String>.Ok("");
-                    }
-                    return Result<String, String>.Ok(rows.get_string(0));
-                }
-                Result.Err(reason) => {
-                    return Result<String, String>.Err(reason);
-                }
-            }
-        }
-        Result.Err(reason) => {
-            return Result<String, String>.Err(reason);
-        }
-    }
+    let computed: String = sha256.hash_text(salt + ":" + password);
+    return computed == expected_hash;
 }
 
 // 从 Cookie 请求头里取指定名字的值；没有返回空串。
@@ -537,81 +481,34 @@ fn cookie_value(request: &Request, name: String): String {
     if (raw.len() == 0) {
         return "";
     }
-    let parts: Vec<String> = text.split(raw, 59);                // ';'
+    let parts: Vec<String> = strings.split(raw, ";");
     let index: uint = 0;
     while (index < parts.len()) {
-        let part: String = parts.get(index).trim();
+        let raw_part: String = parts.get(index);
+        let part: String = raw_part.trim();
         let eq: i64 = part.find("=");
         if (eq > 0) {
-            let key: String = part.slice(0, eq as uint).trim();
+            let raw_key: String = part.slice(0, eq as uint);
+            let key: String = raw_key.trim();
             if (key == name) {
-                let value: String = part.slice(eq as uint + 1, part.len()).trim();
-                vec.free(parts);
+                let raw_value: String = part.slice(eq as uint + 1, part.len());
+                let value: String = raw_value.trim();
+                parts.free();
                 return value;
             }
         }
         index = index + 1;
     }
-    vec.free(parts);
+    parts.free();
     return "";
 }
 
-// 从平铺 JSON 对象里取字符串字段（"key":"value"）。找不到或类型不对返回空串。
-//
-// 演示级的够用解析：不处理嵌套对象、数字 / 布尔字段、重复键。tap 的 std.json
-// 只有转义 / 反转义，没有完整的解析器；登录注册的 body 只有两个字符串字段，
-// 不值得为此引入一整套 JSON AST。
-fn json_string(body: String, key: String): String {
-    let needle: String = "\"" + key + "\"";
-    let at: i64 = body.find(needle);
-    if (at < 0) {
-        return "";
-    }
-    let index: uint = at as uint + needle.len();
-    while (index < body.len() && is_space_byte(body.byte_at(index))) {
-        index = index + 1;
-    }
-    if (index >= body.len() || body.byte_at(index) != 58) {      // ':'
-        return "";
-    }
-    index = index + 1;
-    while (index < body.len() && is_space_byte(body.byte_at(index))) {
-        index = index + 1;
-    }
-    if (index >= body.len() || body.byte_at(index) != 34) {      // '"'
-        return "";
-    }
-    index = index + 1;
-
-    let start: uint = index;
-    while (index < body.len()) {
-        let byte: u8 = body.byte_at(index);
-        if (byte == 92) {                                        // '\\'：跳过被转义的字节
-            index = index + 2;
-            continue;
-        }
-        if (byte == 34) {                                        // '"'
-            break;
-        }
-        index = index + 1;
-    }
-    if (index >= body.len()) {                                   // 引号没闭合
-        return "";
-    }
-    let inner: String = body.slice(start, index);
-    let unescaped: Result<String, String> = json.unescape(inner);
-    match (unescaped) {
-        Result.Ok(value) => {
-            return value;
-        }
-        Result.Err(reason) => {
-            return "";
-        }
-    }
-}
-
-fn is_space_byte(byte: u8): bool {
-    return byte == 32 || byte == 9 || byte == 10 || byte == 13;
+// 从解析好的 JSON 对象里取字符串字段；字段不存在或不是字符串时返回空串。
+// 解析与类型检查交给 std.json 的 Document，不再手写平铺文本匹配。
+fn json_field(doc: &json.Document, key: String): String {
+    let node: i64 = json.get(doc, doc.root, key);
+    let value: Result<String, String> = json.as_string(doc, node);
+    return unwrap_or(value, "");
 }
 
 // 用户名不允许空白和控制字符：去掉首尾空白后，中间也不能有。

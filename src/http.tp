@@ -8,20 +8,19 @@
 // body 上限 MAX_BODY_BYTES（4 MiB），超过直接回 413 —— 不能让一个请求把内存吃光。
 // **不支持** chunked、100-continue、gzip；multipart 由 multipart.tp 在 body 之上解析。
 //
-// 三个类型各自带 impl：Request / Response 的读写都走方法，Connection 的读循环同理。
-// 没有接收者的构造函数（new_response / plain / connect / parse_head）仍是模块函数 ——
-// tap 还不支持 `Response.new()` 这种关联函数调用。
+// 三个类型各自带 impl：Request / Response / Connection 的读写走方法，构造走关联
+// 函数（`Response.new(200)` / `Connection.new(socket)`）；模块函数只留辅助构造与解析
+// （plain / html / parse_head / status_text 等）。
 
-import std.vec as vec;
 import std.vec.Vec;
 import std.bytes as bytes;
 import std.bytes.Bytes;
+import std.string as strings;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
 import std.parse as parse;
 import std.net as net;
 import std.net.Socket;
-import text;
 
 // 头部最多收这么多字节。挡住「一直发头不结束」的慢速攻击，也挡住自己写错的分隔符。
 pub const MAX_HEADER_BYTES: uint = 16384;
@@ -82,7 +81,7 @@ impl Request {
         let headers: &Vec<Header> = &self.headers;
         for (let i: uint = 0; i < headers.len(); i = i + 1) {
             let header: Header = headers.get(i);
-            if (text.equals_ignore_case(header.name, name)) {
+            if (strings.equals_ignore_case(header.name, name)) {
                 return header.value;
             }
         }
@@ -109,26 +108,26 @@ impl Request {
 
     // 取 query 参数，值做 URL 解码；没有返回空串。
     pub fn query_value(&self, name: String): String {
-        let pairs: Vec<String> = text.split(self.query, 38);     // '&'
+        let pairs: Vec<String> = strings.split(self.query, "&");
         let found: String = "";
         for (let i: uint = 0; i < pairs.len(); i = i + 1) {
             let pair: String = pairs.get(i);
             if (pair.len() == 0) {
                 continue;
             }
-            let mark: i64 = text.find(pair, "=", 0);
+            let mark: i64 = pair.find("=");
             let key: String = pair;
             let value: String = "";
             if (mark >= 0) {
                 key = pair.slice(0, mark as uint);
                 value = pair.slice(mark as uint + 1, pair.len());
             }
-            if (text.decode(key) == name) {
-                found = text.decode(value);
+            if (strings.url_decode(key) == name) {
+                found = strings.url_decode(value);
                 break;
             }
         }
-        vec.free(pairs);
+        pairs.free();
         return found;
     }
 
@@ -136,17 +135,18 @@ impl Request {
     // 两边的 `Connection:` 头都能覆盖默认值。
     pub fn wants_keep_alive(&self): bool {
         let raw: String = self.header("connection");
-        let tokens: Vec<String> = text.split(raw, 44);               // ','
+        let tokens: Vec<String> = strings.split(raw, ",");               // ','
         let decision: bool = self.version == "HTTP/1.1";
         for (let i: uint = 0; i < tokens.len(); i = i + 1) {
-            let token: String = text.trim(tokens.get(i));
-            if (text.equals_ignore_case(token, "close")) {
+            let token: String = tokens.get(i);
+            token = token.trim();
+            if (strings.equals_ignore_case(token, "close")) {
                 decision = false;
-            } else if (text.equals_ignore_case(token, "keep-alive")) {
+            } else if (strings.equals_ignore_case(token, "keep-alive")) {
                 decision = true;
             }
         }
-        vec.free(tokens);
+        tokens.free();
         return decision;
     }
 
@@ -170,11 +170,9 @@ impl Request {
 
 // 空的 Request，只给「已经判过 is_err、接下来必定成功」的分支当兜底值用。
 fn empty_request(): Request {
-    let headers: Vec<Header> = vec.new<Header>();
-    let params: Vec<Header> = vec.new<Header>();
     return Request {
         method: "", target: "", path: "", query: "", version: "",
-        headers: headers, params: params, body: bytes.new(),
+        headers: Vec.new(), params: Vec.new(), body: bytes.new(),
     };
 }
 
@@ -196,12 +194,17 @@ pub fn error_text<T>(value: Result<T, String>): String {
 // ---------------------------------------------------------------------------
 
 impl Response {
+    // 空响应（只有状态码）。关联函数写法：`let res: Response = Response.new(200);`。
+    pub fn new(status: i32): Response {
+        return Response { status: status, headers: Vec.new(), body: "" };
+    }
+
     // 按名字取头（大小写不敏感）。用例要断言 405 的 Allow 头时就靠它。
     pub fn header(&self, name: String): String {
         let headers: &Vec<Header> = &self.headers;
         for (let i: uint = 0; i < headers.len(); i = i + 1) {
             let header: Header = headers.get(i);
-            if (text.equals_ignore_case(header.name, name)) {
+            if (strings.equals_ignore_case(header.name, name)) {
                 return header.value;
             }
         }
@@ -210,7 +213,7 @@ impl Response {
 
     // 加一条响应头：Vec 的 push 收 `&mut Vec`，直接原地追加即可。
     pub fn set_header(&mut self, name: String, value: String) {
-        vec.push(&mut self.headers, Header { name: name, value: value });
+        self.headers.push(Header { name: name, value: value });
     }
 
     // 把「状态码 + Content-Type + body」一次性写进自己。
@@ -282,13 +285,8 @@ impl Response {
     }
 }
 
-pub fn new_response(status: i32): Response {
-    let headers: Vec<Header> = vec.new<Header>();
-    return Response { status: status, headers: headers, body: "" };
-}
-
 pub fn body_response(status: i32, content_type: String, body: String): Response {
-    let response: Response = new_response(status);
+    let response: Response = Response.new(status);
     response.body = body;
     response.set_header("Content-Type", content_type);
     return response;
@@ -309,14 +307,14 @@ pub fn json_response(status: i32, body: String): Response {
 
 // 302 跳转。
 pub fn redirect(location: String): Response {
-    let response: Response = new_response(302);
+    let response: Response = Response.new(302);
     response.set_header("Location", location);
     return response;
 }
 
 // 无 body 的响应（204 / 304）。
 pub fn empty(status: i32): Response {
-    return new_response(status);
+    return Response.new(status);
 }
 
 // 状态码对应的原因短语。只列这个框架会真正用到的，其余落到 "Unknown"。
@@ -350,10 +348,6 @@ pub fn status_text(status: i32): String {
 // 连接
 // ---------------------------------------------------------------------------
 
-pub fn connect(socket: Socket): Connection {
-    return Connection { socket: socket, pending: "" };
-}
-
 // 读一块数据。Ok("") 表示对端正常关闭，Err 表示读失败。
 fn read_chunk(socket: &Socket): Result<String, String> {
     let buffer: [u8; 4096] = [0; 4096];
@@ -376,11 +370,16 @@ fn read_chunk(socket: &Socket): Result<String, String> {
 }
 
 impl Connection {
+    // 包装一条刚 accept 出来的套接字。关联函数写法：`Connection.new(socket)`。
+    pub fn new(socket: Socket): Connection {
+        return Connection { socket: socket, pending: "" };
+    }
+
     // 读一个完整请求。没有新请求时阻塞在 socket 上。
     pub fn read_request(&mut self): ReadOutcome {
         // 1. 先把头部收齐（到空行为止）。
         let terminator: String = "\r\n\r\n";
-        let head_end: i64 = text.find(self.pending, terminator, 0);
+        let head_end: i64 = self.pending.find(terminator);
         while (head_end < 0) {
             if (self.pending.len() > MAX_HEADER_BYTES) {
                 return ReadOutcome.Failed("request header is larger than 16 KiB");
@@ -398,7 +397,7 @@ impl Connection {
                 return ReadOutcome.Failed("connection closed in the middle of a request");
             }
             self.pending = self.pending + piece;
-            head_end = text.find(self.pending, terminator, 0);
+            head_end = self.pending.find(terminator);
         }
 
         // 2. 解析请求行和头部。
@@ -430,8 +429,7 @@ impl Connection {
         let buffered: uint = self.pending.len() - head_length;
         if (buffered >= body_length) {
             let complete: Bytes = bytes.with_capacity(body_length);
-            bytes.extend(&mut complete,
-                         self.pending.slice(head_length, head_length + body_length));
+            complete.extend(self.pending.slice(head_length, head_length + body_length));
             self.pending = self.pending.slice(head_length + body_length, self.pending.len());
             request.body = complete;
             return ReadOutcome.Ready(request);
@@ -440,7 +438,7 @@ impl Connection {
         // 已经读进来的那部分先放进 body，后面的块按需追加（Bytes 扩容按 2 倍增长，
         // 不会像逐块拼 String 那样每次拷贝整个前缀）。
         let body: Bytes = bytes.with_capacity(body_length);
-        bytes.extend(&mut body, self.pending.slice(head_length, self.pending.len()));
+        body.extend(self.pending.slice(head_length, self.pending.len()));
         self.pending = "";
         let received: uint = buffered;
         while (received < body_length) {
@@ -454,10 +452,10 @@ impl Connection {
             }
             let needed: uint = body_length - received;
             if (piece.len() <= needed) {
-                bytes.extend(&mut body, piece);
+                body.extend(piece);
                 received = received + piece.len();
             } else {
-                bytes.extend(&mut body, piece.slice(0, needed));
+                body.extend(piece.slice(0, needed));
                 self.pending = piece.slice(needed, piece.len());
                 received = body_length;
             }
@@ -491,55 +489,58 @@ impl Connection {
 
 // 只解析头部块（不含空行和 body），给 read_request 和测试共用。
 pub fn parse_head(head: String): Result<Request, String> {
-    let lines: Vec<String> = text.split(head, 10);              // '\n'，'\r' 由 trim 收掉
+    let lines: Vec<String> = strings.split(head, "\n");              // '\r' 由 trim 收掉
     if (lines.len() == 0) {
-        vec.free(lines);
+        lines.free();
         return Result<Request, String>.Err("empty request");
     }
 
-    let words: Vec<String> = text.split_words(lines.get(0));
+    let words: Vec<String> = strings.split_whitespace(lines.get(0));
     if (words.len() < 3) {
-        vec.free(words);
-        vec.free(lines);
+        words.free();
+        lines.free();
         return Result<Request, String>.Err("malformed request line");
     }
     let method: String = words.get(0);
     let target: String = words.get(1);
     let version: String = words.get(2);
-    vec.free(words);
+    words.free();
 
-    let headers: Vec<Header> = vec.new<Header>();
+    let headers: Vec<Header> = Vec.new();
     for (let i: uint = 1; i < lines.len(); i = i + 1) {
-        let line: String = text.trim(lines.get(i));
+        let raw_line: String = lines.get(i);
+        let line: String = raw_line.trim();
         if (line.len() == 0) {
             continue;
         }
-        let colon: i64 = text.find(line, ":", 0);
+        let colon: i64 = line.find(":");
         if (colon <= 0) {
-            vec.free(headers);
-            vec.free(lines);
+            headers.free();
+            lines.free();
             return Result<Request, String>.Err("malformed header line");
         }
-        let name: String = text.trim(line.slice(0, colon as uint));
-        let value: String = text.trim(line.slice(colon as uint + 1, line.len()));
+        let raw_name: String = line.slice(0, colon as uint);
+        let name: String = raw_name.trim();
+        let raw_value: String = line.slice(colon as uint + 1, line.len());
+        let value: String = raw_value.trim();
         headers.push(Header { name: name, value: value });
     }
-    vec.free(lines);
+    lines.free();
 
     // target 里可能带 query：/a?x=1
     let path: String = target;
     let query: String = "";
-    let mark: i64 = text.find(target, "?", 0);
+    let mark: i64 = target.find("?");
     if (mark >= 0) {
         path = target.slice(0, mark as uint);
         query = target.slice(mark as uint + 1, target.len());
     }
 
-    let params: Vec<Header> = vec.new<Header>();
+    let params: Vec<Header> = Vec.new();
     return Result<Request, String>.Ok(Request {
         method: method,
         target: target,
-        path: text.decode(path),
+        path: strings.url_decode(path),
         query: query,
         version: version,
         headers: headers,

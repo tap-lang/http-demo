@@ -14,7 +14,6 @@
 import std.parse as parse;
 import std.string_builder as sb;
 import std.string_builder.StringBuilder;
-import std.vec as vec;
 import std.vec.Vec;
 import dot_env;
 import dot_env.Entry;
@@ -55,7 +54,7 @@ fn session_table_sql(): String {
 
 // 用 .env 的 DB_* 配置建一个连接。
 pub fn connect(): Result<Conn, String> {
-    let cfg: Vec<Entry> = vec.new();
+    let cfg: Vec<Entry> = Vec.new();
     let loaded: Result<Vec<Entry>, String> = dot_env.load(".env");
     match (loaded) {
         Result.Ok(value) => {

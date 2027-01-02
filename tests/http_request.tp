@@ -6,7 +6,6 @@
 import http;
 import http.Request;
 import http.Response;
-import text;
 import lib;
 import lib.Case;
 
@@ -15,7 +14,7 @@ fn parse(raw: String): Request {
 }
 
 fn main(): i32 {
-    let c: Case = lib.case();
+    let c: Case = Case.new();
 
     // ---- 请求行 + 头部 ----
     let raw: String = "POST /api/users?id=7 HTTP/1.1\r\n"

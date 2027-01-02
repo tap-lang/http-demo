@@ -3,18 +3,18 @@
 // 用例本身是普通 tap 文件（有自己的 main，返回 0 表示通过），由 `tapm test` 跑。
 //
 // 断言都是 `&mut self` 方法：失败计数就地加在同一个 Case 上，所以调用点不用写
-// `c = lib.expect_x(c, ...)` 这种「传进去再拿回来」的写法。`case()` 没有接收者，
-// 只能是模块函数。
+// `c = lib.expect_x(c, ...)` 这种「传进去再拿回来」的写法。构造走关联函数
+// `Case.new()`。
 
 pub struct Case {
     failures: i32,
 }
 
-pub fn case(): Case {
-    return Case { failures: 0 };
-}
-
 impl Case {
+    pub fn new(): Case {
+        return Case { failures: 0 };
+    }
+
     pub fn fail(&mut self, message: String) {
         print("    FAIL: {}\n", message);
         self.failures = self.failures + 1;

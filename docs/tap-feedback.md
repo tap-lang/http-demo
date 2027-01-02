@@ -77,3 +77,21 @@
 12. 平台条件编译（`cfg(target_os)` 之类），顺带解决 `setenv` 与可变全局缓存（#10、#11）。
 13. 标准库补日期时间、SHA-256 / 安全随机、Base64 / URL 编码（#16、#17、#21）。
 14. `Result` 类型参数推导 / 简写，减少 `Result<Vec<Part>, String>.Err(...)` 噪音（#5）。
+
+## 后续更新（2027-01-02 晚，按最新 tap 重构后）
+
+最新编译器和标准库已补齐大部分短板，http-demo 也同步做了重构：
+
+| 原编号 | 现状 |
+|---|---|
+| #1 | 已支持关联函数：`Vec.new()` / `Router.new()` / `Response.new()` / `Connection.new()` / `Case.new()`，demo 已全面切换 |
+| #12 | `std.json.Builder` 可用，`auth` / `main` / `avatar` 的 JSON 响应改走 builder |
+| #14 | `std.hashmap` / `std.hashset` 已提供；demo 的 header/param 仍是小规模线性扫 `Vec` |
+| #15 | `std.json.parse` / `Document` 可用，`auth` 已删掉手写 `json_string()` |
+| #16 | `std.sha256`、`std.random.secure_hex` 可用，盐/哈希/会话 token/头像随机串全部本地生成，不再绕 MySQL |
+| #17 | `std.time` 可用；会话过期仍交给 MySQL `NOW()` |
+| #18 | `Bytes` 已有 `find_slice` / `extend_slice` / `extend_bytes` / `from_slice`（`&[u8]` 子切片语法仍缺，multipart 保留手写 `find_bytes`） |
+| #19 | `String.find_from` 已内建；`src/text.tp` 与 `tests/text_utils.tp` 已删除，改用 `std.string` / `String` 方法 |
+| #21 | `std.base64`、`std.string.url_encode/decode` 已提供；multipart 仍自研 |
+
+仍保留的短板：#2 结构体字段函数指针不能直接调、#3 const 表达式、#4 match 形式、#5 Result 类型参数噪音、#6 整数类型转换噪音、#9 缺失/可空表达、#10 平台条件编译、#11 可变全局配置缓存等。
