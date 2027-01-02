@@ -55,12 +55,12 @@ pub fn boundary_of(content_type: String): String {
         if (eq <= 0) {
             continue;
         }
-        let raw_key: String = item.slice(0, eq as uint);
+        let raw_key: String = item.slice(0, eq);
         let key: String = raw_key.trim();
         if (!strings.equals_ignore_case(key, "boundary")) {
             continue;
         }
-        let raw_value: String = item.slice(eq as uint + 1, item.len());
+        let raw_value: String = item.slice(eq + 1, item.len());
         let value: String = raw_value.trim();
         if (value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")) {
             value = value.slice(1, value.len() - 1);
@@ -89,7 +89,7 @@ pub fn boundary_of(content_type: String): String {
 pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
     let boundary: String = boundary_of(content_type);
     if (boundary.len() == 0) {
-        return Result<Vec<Part>, String>.Err("missing or invalid multipart boundary");
+        return Result.Err("missing or invalid multipart boundary");
     }
     let delimiter: String = "--" + boundary;
     let marker: String = "\r\n" + delimiter;
@@ -100,12 +100,12 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
     let first: i64 = find_bytes(raw, delimiter, 0);
     if (first < 0) {
         parts.free();
-        return Result<Vec<Part>, String>.Err("multipart boundary not found in body");
+        return Result.Err("multipart boundary not found in body");
     }
-    let first_at: uint = first as uint;
+    let first_at: uint = first;
     if (first_at > 0 && !(first_at >= 2 && raw[first_at - 2] == 13 && raw[first_at - 1] == 10)) {
         parts.free();
-        return Result<Vec<Part>, String>.Err("multipart boundary is not at a line start");
+        return Result.Err("multipart boundary is not at a line start");
     }
 
     let cursor: uint = first_at + delimiter.len();
@@ -121,32 +121,32 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
         }
         if (cursor + 2 > raw.len() || raw[cursor] != 13 || raw[cursor + 1] != 10) {
             parts.free();
-            return Result<Vec<Part>, String>.Err("malformed multipart delimiter line");
+            return Result.Err("malformed multipart delimiter line");
         }
         cursor = cursor + 2;
         if (parts.len() >= MAX_PARTS) {
             parts.free();
-            return Result<Vec<Part>, String>.Err("too many multipart fields");
+            return Result.Err("too many multipart fields");
         }
 
         // 分片头：到空行为止（头部是 ASCII 文本，转成 String 再解析）。
         let head_end: i64 = find_bytes(raw, "\r\n\r\n", cursor);
         if (head_end < 0) {
             parts.free();
-            return Result<Vec<Part>, String>.Err("malformed multipart part headers");
+            return Result.Err("malformed multipart part headers");
         }
-        let head: String = range_to_string(raw, cursor, head_end as uint);
-        let content_start: uint = head_end as uint + 4;
+        let head: String = range_to_string(raw, cursor, head_end);
+        let content_start: uint = head_end + 4;
 
         // 分片数据：到下一个 "\r\n--boundary" 为止。数据里普通的 CRLF 不受影响，
         // 只有「CRLF + --boundary」才是分界。
         let data_end: i64 = find_bytes(raw, marker, content_start);
         if (data_end < 0) {
             parts.free();
-            return Result<Vec<Part>, String>.Err("unterminated multipart part");
+            return Result.Err("unterminated multipart part");
         }
-        let data: Bytes = slice_bytes(raw, content_start, data_end as uint);
-        cursor = data_end as uint + 2 + delimiter.len();
+        let data: Bytes = slice_bytes(raw, content_start, data_end);
+        cursor = data_end + 2 + delimiter.len();
 
         let part: Part = Part { name: "", filename: "", content_type: "", data: data };
         let lines: Vec<String> = strings.split(head, "\n");          // '\r' 由 trim 收掉
@@ -157,9 +157,9 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
             if (colon <= 0) {
                 continue;
             }
-            let raw_name: String = line.slice(0, colon as uint);
+            let raw_name: String = line.slice(0, colon);
             let header_name: String = raw_name.trim();
-            let raw_value: String = line.slice(colon as uint + 1, line.len());
+            let raw_value: String = line.slice(colon + 1, line.len());
             let header_value: String = raw_value.trim();
             if (strings.equals_ignore_case(header_name, "content-disposition")) {
                 part.name = disposition_param(header_value, "name");
@@ -171,7 +171,7 @@ pub fn parse(content_type: String, body: &Bytes): Result<Vec<Part>, String> {
         lines.free();
         parts.push(part);
     }
-    return Result<Vec<Part>, String>.Ok(parts);
+    return Result.Ok(parts);
 }
 
 // 按字段名找第一个分片，返回下标；找不到返回 -1。
@@ -182,7 +182,7 @@ pub fn find_part(parts: &Vec<Part>, name: String): i64 {
     while (index < parts.len()) {
         let part: &Part = parts.get_ref(index);
         if (part.name == name) {
-            return index as i64;
+            return index;
         }
         index = index + 1;
     }
@@ -194,7 +194,7 @@ pub fn find_part(parts: &Vec<Part>, name: String): i64 {
 fn find_bytes(haystack: &[u8], needle: String, from: uint): i64 {
     let length: uint = needle.len();
     if (length == 0) {
-        return from as i64;
+        return from;
     }
     if (from >= haystack.len() || length > haystack.len() - from) {
         return -1;
@@ -211,7 +211,7 @@ fn find_bytes(haystack: &[u8], needle: String, from: uint): i64 {
             offset = offset + 1;
         }
         if (matched) {
-            return index as i64;
+            return index;
         }
         index = index + 1;
     }
@@ -259,12 +259,12 @@ fn disposition_param(value: String, key: String): String {
         if (eq <= 0) {
             continue;
         }
-        let raw_name: String = item.slice(0, eq as uint);
+        let raw_name: String = item.slice(0, eq);
         let name: String = raw_name.trim();
         if (!strings.equals_ignore_case(name, key)) {
             continue;
         }
-        let raw_value: String = item.slice(eq as uint + 1, item.len());
+        let raw_value: String = item.slice(eq + 1, item.len());
         let raw: String = raw_value.trim();
         if (raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"")) {
             found = raw.slice(1, raw.len() - 1);

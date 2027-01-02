@@ -196,7 +196,7 @@ http.redirect("/")  http.empty(204)  http.parse_head(head)  http.status_text(404
 tapm test        # 或 TAPM=/path/to/tapm TAP=/path/to/tap tapm test
 ```
 
-用例是普通 tap 文件，断言库在 `tests/lib.tp`：
+用例是普通 tap 文件，直接使用内建 `assert(cond, "说明")` 语句；每个用例有自己的 `main`，返回 0 表示通过：
 
 | 用例 | 覆盖 |
 |---|---|
@@ -221,6 +221,3 @@ tapm test        # 或 TAPM=/path/to/tapm TAP=/path/to/tap tapm test
   `KEEP_ALIVE=1` 启动，代价是并发客户端会互相排队。
 - **没有并发**。一次处理一个连接，慢请求会挡住后面所有人。要做并发得先给 `std.net`
   加非阻塞 + 事件循环，不是在这里堆线程。
-- **存进结构体的函数指针不能直接调**。`route.handler(req, res)` 编不过，要先
-  `let h: *fn(&Request, &mut Response) = route.handler; h(req, res)`。
-  字段类型是函数指针时，调用点只认标识符，不认字段访问。

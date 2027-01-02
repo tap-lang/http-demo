@@ -112,8 +112,7 @@ impl Router {
             }
 
             request.params = params;
-            let handler: *fn(&Request, &mut Response) = route.handler;
-            handler(request, response);
+            route.handler(request, response);
             return;
         }
 
@@ -160,8 +159,7 @@ impl Router {
             let params: Vec<Header> = Vec.new();
             params.push(Header { name: "path", value: rest });
             request.params = params;
-            let handler: *fn(&Request, &mut Response) = mount.handler;
-            handler(request, response);
+            mount.handler(request, response);
             return true;
         }
         return false;

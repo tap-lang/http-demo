@@ -119,8 +119,8 @@ impl Request {
             let key: String = pair;
             let value: String = "";
             if (mark >= 0) {
-                key = pair.slice(0, mark as uint);
-                value = pair.slice(mark as uint + 1, pair.len());
+                key = pair.slice(0, mark);
+                value = pair.slice(mark + 1, pair.len());
             }
             if (strings.url_decode(key) == name) {
                 found = strings.url_decode(value);
@@ -156,37 +156,12 @@ impl Request {
         if (raw.len() == 0) {
             return 0;
         }
-        let parsed: Result<i64, String> = parse.parse_i64(raw);
-        if (is_err(parsed)) {
-            return -1;
-        }
-        let value: i64 = unwrap_or(parsed, -1);
+        let value: i64 = unwrap_or(parse.parse_i64(raw), -1);
         if (value < 0) {
             return -1;
         }
         return value;
     }
-}
-
-// 空的 Request，只给「已经判过 is_err、接下来必定成功」的分支当兜底值用。
-fn empty_request(): Request {
-    return Request {
-        method: "", target: "", path: "", query: "", version: "",
-        headers: Vec.new(), params: Vec.new(), body: bytes.new(),
-    };
-}
-
-// 取 Err 里的文本；Ok 返回空串。给「先 is_err 判断、再 unwrap」的写法省一次 match。
-pub fn error_text<T>(value: Result<T, String>): String {
-    match (value) {
-        Result.Ok(inner) => {
-            return "";
-        }
-        Result.Err(reason) => {
-            return reason;
-        }
-    }
-    return "";
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +239,7 @@ impl Response {
         let bodyless: bool = self.status == 204 || self.status == 304;
         if (!bodyless) {
             builder.append("Content-Length: ");
-            builder.append(parse.format_i64(self.body.len() as i64));
+            builder.append(parse.format_i64(self.body.len()));
             builder.append("\r\n");
         }
         builder.append("Connection: ");
@@ -353,20 +328,20 @@ fn read_chunk(socket: &Socket): Result<String, String> {
     let buffer: [u8; 4096] = [0; 4096];
     let count: i64 = net.receive(socket, &buffer[0], 4096);
     if (count < 0) {
-        return Result<String, String>.Err("receive() failed");
+        return Result.Err("receive() failed");
     }
     if (count == 0) {
-        return Result<String, String>.Ok("");
+        return Result.Ok("");
     }
     let builder: StringBuilder = sb.new();
     let index: uint = 0;
-    while (index < count as uint) {
+    while (index < count) {
         builder.append_byte(buffer[index]);
         index = index + 1;
     }
     let chunk: String = builder.to_string();
     builder.free();
-    return Result<String, String>.Ok(chunk);
+    return Result.Ok(chunk);
 }
 
 impl Connection {
@@ -384,11 +359,12 @@ impl Connection {
             if (self.pending.len() > MAX_HEADER_BYTES) {
                 return ReadOutcome.Failed("request header is larger than 16 KiB");
             }
-            let chunk: Result<String, String> = read_chunk(&self.socket);
-            if (is_err(chunk)) {
-                return ReadOutcome.Failed(error_text(chunk));
-            }
-            let piece: String = unwrap_or(chunk, "");
+            let piece: String = match (read_chunk(&self.socket)) {
+                Result.Ok(value) => value,
+                Result.Err(reason) => {
+                    return ReadOutcome.Failed(reason);
+                }
+            };
             if (piece.len() == 0) {
                 // 对端关了。手里没攒下半个请求才算正常关闭 —— 否则就是被截断的报文。
                 if (self.pending.len() == 0) {
@@ -401,31 +377,27 @@ impl Connection {
         }
 
         // 2. 解析请求行和头部。
-        let parsed: Result<Request, String> = parse_head(self.pending.slice(0, head_end as uint));
-        let request: Request = empty_request();
-        match (parsed) {
-            Result.Ok(inner) => {
-                request = inner;
-            }
+        let request: Request = match (parse_head(self.pending.slice(0, head_end))) {
+            Result.Ok(inner) => inner,
             Result.Err(reason) => {
                 return ReadOutcome.Failed(reason);
             }
-        }
+        };
 
         // 3. 按 Content-Length 把 body 收齐。head_end 之后 4 字节是空行。
-        let head_length: uint = head_end as uint + 4;
+        let head_length: uint = head_end + 4;
         let wanted: i64 = request.content_length();
         if (wanted < 0) {
             return ReadOutcome.Failed("invalid Content-Length header");
         }
-        if (wanted > MAX_BODY_BYTES as i64) {
+        if (wanted > MAX_BODY_BYTES) {
             return ReadOutcome.TooLarge;
         }
 
         // body 是任意字节（JSON、multipart 里的图片……），用 Bytes 装而不是 String。
         // pending 里头部之后可能已经带了全部或一部分 body；超出 body 的字节属于
         // 流水线里的下一个请求，继续留在 pending。
-        let body_length: uint = wanted as uint;
+        let body_length: uint = wanted;
         let buffered: uint = self.pending.len() - head_length;
         if (buffered >= body_length) {
             let complete: Bytes = bytes.with_capacity(body_length);
@@ -442,11 +414,12 @@ impl Connection {
         self.pending = "";
         let received: uint = buffered;
         while (received < body_length) {
-            let chunk: Result<String, String> = read_chunk(&self.socket);
-            if (is_err(chunk)) {
-                return ReadOutcome.Failed(error_text(chunk));
-            }
-            let piece: String = unwrap_or(chunk, "");
+            let piece: String = match (read_chunk(&self.socket)) {
+                Result.Ok(value) => value,
+                Result.Err(reason) => {
+                    return ReadOutcome.Failed(reason);
+                }
+            };
             if (piece.len() == 0) {
                 return ReadOutcome.Failed("connection closed in the middle of a body");
             }
@@ -471,8 +444,8 @@ impl Connection {
         let payload: String = response.build(keep_alive);
         let total: uint = payload.len();
         let sent: i64 = 0;
-        while (sent < total as i64) {
-            let count: i64 = net.send_text(&self.socket, payload.slice(sent as uint, total));
+        while (sent < total) {
+            let count: i64 = net.send_text(&self.socket, payload.slice(sent, total));
             if (count <= 0) {
                 return -1;
             }
@@ -492,14 +465,14 @@ pub fn parse_head(head: String): Result<Request, String> {
     let lines: Vec<String> = strings.split(head, "\n");              // '\r' 由 trim 收掉
     if (lines.len() == 0) {
         lines.free();
-        return Result<Request, String>.Err("empty request");
+        return Result.Err("empty request");
     }
 
     let words: Vec<String> = strings.split_whitespace(lines.get(0));
     if (words.len() < 3) {
         words.free();
         lines.free();
-        return Result<Request, String>.Err("malformed request line");
+        return Result.Err("malformed request line");
     }
     let method: String = words.get(0);
     let target: String = words.get(1);
@@ -517,11 +490,11 @@ pub fn parse_head(head: String): Result<Request, String> {
         if (colon <= 0) {
             headers.free();
             lines.free();
-            return Result<Request, String>.Err("malformed header line");
+            return Result.Err("malformed header line");
         }
-        let raw_name: String = line.slice(0, colon as uint);
+        let raw_name: String = line.slice(0, colon);
         let name: String = raw_name.trim();
-        let raw_value: String = line.slice(colon as uint + 1, line.len());
+        let raw_value: String = line.slice(colon + 1, line.len());
         let value: String = raw_value.trim();
         headers.push(Header { name: name, value: value });
     }
@@ -532,12 +505,12 @@ pub fn parse_head(head: String): Result<Request, String> {
     let query: String = "";
     let mark: i64 = target.find("?");
     if (mark >= 0) {
-        path = target.slice(0, mark as uint);
-        query = target.slice(mark as uint + 1, target.len());
+        path = target.slice(0, mark);
+        query = target.slice(mark + 1, target.len());
     }
 
     let params: Vec<Header> = Vec.new();
-    return Result<Request, String>.Ok(Request {
+    return Result.Ok(Request {
         method: method,
         target: target,
         path: strings.url_decode(path),

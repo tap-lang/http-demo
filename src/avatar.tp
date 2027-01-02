@@ -23,7 +23,6 @@ import std.random as random;
 import std.vec.Vec;
 import auth;
 import db;
-import http;
 import http.Request;
 import http.Response;
 import multipart;
@@ -35,32 +34,15 @@ import mysql.mysql.ResultSet;
 pub const MAX_AVATAR_BYTES: uint = 2 * 1024 * 1024;
 
 // 相对 public/ 的目录（写进数据库）和相对项目根的目录（读写文件用）。
-// const 不能拼接，所以写成函数。
-fn avatar_relative_dir(): String {
-    return "uploads/avatars";
-}
+const AVATAR_RELATIVE_DIR: String = "uploads/avatars";
+const AVATAR_PUBLIC_DIR: String = "public/uploads/avatars";
 
-fn avatar_public_dir(): String {
-    return "public/uploads/avatars";
-}
-
-// 启动时确保 public/uploads/avatars 存在。make_dir 只建一级，所以分两次。
+// 启动时确保 public/uploads/avatars 存在（多级目录一次建齐）。
 pub fn ensure_storage(): Result<i32, String> {
-    let uploads_dir: String = "public/uploads";
-    let uploads: i32 = fs.make_dir(uploads_dir);
-    if (uploads != 0) {
-        if (!fs.is_dir(uploads_dir)) {
-            return Result<i32, String>.Err("cannot create public/uploads");
-        }
+    if (fs.make_dir_all(AVATAR_PUBLIC_DIR) != 0) {
+        return Result.Err("cannot create public/uploads/avatars");
     }
-    let avatars_dir: String = avatar_public_dir();
-    let avatars: i32 = fs.make_dir(avatars_dir);
-    if (avatars != 0) {
-        if (!fs.is_dir(avatars_dir)) {
-            return Result<i32, String>.Err("cannot create public/uploads/avatars");
-        }
-    }
-    return Result<i32, String>.Ok(0);
+    return Result.Ok(0);
 }
 
 // POST /api/avatar
@@ -76,17 +58,13 @@ pub fn upload(request: &Request, response: &mut Response) {
         reply_error(response, 415, "content type must be multipart/form-data");
         return;
     }
-    let parsed: Result<Vec<Part>, String> = multipart.parse(content_type, &request.body);
-    let parts: Vec<Part> = Vec.new();
-    match (parsed) {
-        Result.Ok(value) => {
-            parts = value;
-        }
+    let parts: Vec<Part> = match (multipart.parse(content_type, &request.body)) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
             reply_error(response, 400, reason);
             return;
         }
-    }
+    };
 
     let index: i64 = multipart.find_part(&parts, "avatar");
     if (index < 0) {
@@ -94,7 +72,7 @@ pub fn upload(request: &Request, response: &mut Response) {
         return;
     }
     // 分片数据是 Bytes（不可 Copy），拿引用用；parts 活到函数结束，引用一直有效。
-    let file: &Part = parts.get_ref(index as uint);
+    let file: &Part = parts.get_ref(index);
     let size: uint = file.data.len();
     if (size == 0) {
         reply_error(response, 400, "avatar file is empty");
@@ -110,78 +88,74 @@ pub fn upload(request: &Request, response: &mut Response) {
         return;
     }
 
-    let connected: Result<Conn, String> = db.connect();
-    match (connected) {
-        Result.Ok(conn) => {
-            save_avatar(&conn, response, token, &file.data, ext);
-        }
+    let connected: Conn = match (db.connect()) {
+        Result.Ok(conn) => conn,
         Result.Err(reason) => {
             reply_error(response, 500, "database unavailable: " + reason);
+            return;
         }
-    }
+    };
+    save_avatar(&connected, response, token, &file.data, ext);
 }
 
 // 连接已经建好之后的流程：查用户 → 写文件 → 更新 user.avatar → 删旧文件。
 fn save_avatar(conn: &Conn, response: &mut Response, token: String, data: &Bytes,
                ext: String) {
     // 一次把用户和旧头像路径查出来；随机串在本地用操作系统的安全随机源生成。
-    let found: Result<ResultSet, String> = conn.query(
+    let rows: ResultSet = match (conn.query(
         "SELECT u.id, u.username, u.role, u.avatar"
         + " FROM `session` s JOIN `user` u ON u.id = s.user_id"
-        + " WHERE s.token = '" + db.escape(token) + "' AND s.expires_at > NOW() LIMIT 1");
-    match (found) {
-        Result.Ok(rows) => {
-            let more: Result<bool, String> = rows.next();
-            match (more) {
-                Result.Ok(has) => {
-                    if (!has) {
-                        reply_error(response, 401, "not logged in");
-                        return;
-                    }
-                    let id: i64 = unwrap_or(rows.get_i64(0), 0);
-                    let username: String = rows.get_string(1);
-                    let role: String = rows.get_string(2);
-                    let old_avatar: String = rows.get_string(3);
-                    let nonce: String = random.secure_hex(8);
-
-                    let relative: String = avatar_relative_dir() + "/" + parse.format_i64(id)
-                        + "-" + nonce + "." + ext;
-                    let written: i64 = fs.write_binary("public/" + relative, data);
-                    if (written < 0 || written != data.len() as i64) {
-                        fs.remove("public/" + relative);            // 写了一半的文件别留下
-                        reply_error(response, 500, "cannot save avatar");
-                        return;
-                    }
-
-                    let id_text: String = parse.format_i64(id);
-                    let updated: Result<u64, String> = conn.exec(
-                        "UPDATE `user` SET avatar = '" + db.escape(relative)
-                        + "', update_time = NOW() WHERE id = " + id_text);
-                    match (updated) {
-                        Result.Ok(value) => {
-                            // 新头像已经生效，旧文件没人引用了，删掉。
-                            if (old_avatar.starts_with("uploads/avatars/")
-                                    && !old_avatar.contains("..")) {
-                                fs.remove("public/" + old_avatar);
-                            }
-                            response.reply_json(200, "{\"ok\":true,\"user\":"
-                                + auth.user_json(id as u64, username, role, relative) + "}");
-                        }
-                        Result.Err(reason) => {
-                            fs.remove("public/" + relative);
-                            reply_error(response, 500, "update failed: " + reason);
-                        }
-                    }
-                }
-                Result.Err(reason) => {
-                    reply_error(response, 500, "query failed: " + reason);
-                }
-            }
-        }
+        + " WHERE s.token = '" + db.escape(token) + "' AND s.expires_at > NOW() LIMIT 1")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
             reply_error(response, 500, "query failed: " + reason);
+            return;
+        }
+    };
+    let has: bool = match (rows.next()) {
+        Result.Ok(value) => value,
+        Result.Err(reason) => {
+            reply_error(response, 500, "query failed: " + reason);
+            return;
+        }
+    };
+    if (!has) {
+        reply_error(response, 401, "not logged in");
+        return;
+    }
+    let id: i64 = unwrap_or(rows.get_i64(0), 0);
+    let username: String = rows.get_string(1);
+    let role: String = rows.get_string(2);
+    let old_avatar: String = rows.get_string(3);
+    let nonce: String = random.secure_hex(8);
+
+    let relative: String = AVATAR_RELATIVE_DIR + "/" + parse.format_i64(id)
+        + "-" + nonce + "." + ext;
+    let written: i64 = fs.write_binary("public/" + relative, data);
+    if (written < 0 || written != data.len()) {
+        fs.remove("public/" + relative);            // 写了一半的文件别留下
+        reply_error(response, 500, "cannot save avatar");
+        return;
+    }
+
+    let id_text: String = parse.format_i64(id);
+    match (conn.exec(
+        "UPDATE `user` SET avatar = '" + db.escape(relative)
+        + "', update_time = NOW() WHERE id = " + id_text)) {
+        Result.Ok(value) => {}
+        Result.Err(reason) => {
+            fs.remove("public/" + relative);
+            reply_error(response, 500, "update failed: " + reason);
+            return;
         }
     }
+
+    // 新头像已经生效，旧文件没人引用了，删掉。
+    if (old_avatar.starts_with("uploads/avatars/") && !old_avatar.contains("..")) {
+        fs.remove("public/" + old_avatar);
+    }
+    response.reply_json(200, "{\"ok\":true,\"user\":"
+        + auth.user_json(id, username, role, relative) + "}");
 }
 
 // 按文件头魔数判断图片类型，返回扩展名；不认识返回空串。

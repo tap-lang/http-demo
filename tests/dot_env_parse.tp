@@ -9,12 +9,8 @@ import std.string_builder.StringBuilder;
 import std.vec.Vec;
 import dot_env;
 import dot_env.Entry;
-import lib;
-import lib.Case;
 
 fn main(): i32 {
-    let c: Case = Case.new();
-
     // ---- 正常解析：裸值 / 引号 / 转义 / export / 注释 / 空行 / CRLF ----
     let sample: String = "# 数据库配置\n" +
         "\n" +
@@ -28,36 +24,31 @@ fn main(): i32 {
         "CRLF_KEY=crlf\r\n";
     fs.write_text(".env.test", sample);
 
-    let loaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let entries: Vec<Entry> = Vec.new();
-    match (loaded) {
-        Result.Ok(value) => {
-            entries = value;
-        }
+    let entries: Vec<Entry> = match (dot_env.load(".env.test")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
-            c.fail("正常样例不应报错: " + reason);
+            print("正常样例不应报错: {}\n", reason);
             fs.remove(".env.test");
             return 1;
         }
-    }
-    c.expect_i32(entries.len() as i32, 8, "注释和空行不计入条目");
+    };
+    assert(entries.len() == 8, "注释和空行不计入条目");
 
-    c.expect_string(dot_env.lookup(&entries, "HOST", ""), "127.0.0.1", "裸值");
-    c.expect_string(dot_env.lookup(&entries, "PORT", ""), "8080", "数字裸值");
-    c.expect_string(dot_env.lookup(&entries, "GREETING", ""),
-                          "hello" + "\t" + "world", "双引号内 \\t 转义");
-    c.expect_string(dot_env.lookup(&entries, "RAW", ""), "a $b #c",
-                          "单引号是字面量，行内 # 不剥离");
-    c.expect_string(dot_env.lookup(&entries, "TOKEN", ""), "abc==xyz",
-                          "值里的 = 保留（按第一个 = 分界）");
-    c.expect_string(dot_env.lookup(&entries, "EMPTY", "missing"), "",
-                          "显式空值");
-    c.expect_string(dot_env.lookup(&entries, "SPACED", ""), "padded value",
-                          "KEY/VALUE 两端空白去掉");
-    c.expect_string(dot_env.lookup(&entries, "CRLF_KEY", ""), "crlf",
-                          "CRLF 行尾的 \\r 不进值");
-    c.expect_string(dot_env.lookup(&entries, "NO_SUCH", "fallback"), "fallback",
-                          "lookup 找不到时给 fallback");
+    assert(dot_env.lookup(&entries, "HOST", "") == "127.0.0.1", "裸值");
+    assert(dot_env.lookup(&entries, "PORT", "") == "8080", "数字裸值");
+    assert(dot_env.lookup(&entries, "GREETING", "") == "hello" + "\t" + "world",
+           "双引号内 \\t 转义");
+    assert(dot_env.lookup(&entries, "RAW", "") == "a $b #c",
+           "单引号是字面量，行内 # 不剥离");
+    assert(dot_env.lookup(&entries, "TOKEN", "") == "abc==xyz",
+           "值里的 = 保留（按第一个 = 分界）");
+    assert(dot_env.lookup(&entries, "EMPTY", "missing") == "", "显式空值");
+    assert(dot_env.lookup(&entries, "SPACED", "") == "padded value",
+           "KEY/VALUE 两端空白去掉");
+    assert(dot_env.lookup(&entries, "CRLF_KEY", "") == "crlf",
+           "CRLF 行尾的 \\r 不进值");
+    assert(dot_env.lookup(&entries, "NO_SUCH", "fallback") == "fallback",
+           "lookup 找不到时给 fallback");
 
     entries.free();
     fs.remove(".env.test");
@@ -66,38 +57,28 @@ fn main(): i32 {
     // 在 shell 里设了 DBG_MARKER=from-env 再跑这个用例时，环境值赢过文件值。
     // 没设时走文件值 —— 两个分支都验一遍优先级逻辑。
     fs.write_text(".env.test", "DBG_MARKER=from-file\n");
-    let reloaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let again: Vec<Entry> = Vec.new();
-    match (reloaded) {
-        Result.Ok(value) => {
-            again = value;
-        }
+    let again: Vec<Entry> = match (dot_env.load(".env.test")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
-            c.fail("重读样例不应报错: " + reason);
+            print("重读样例不应报错: {}\n", reason);
             fs.remove(".env.test");
             return 1;
         }
-    }
+    };
     let marker: String = dot_env.lookup(&again, "DBG_MARKER", "");
-    if (marker != "from-file" && marker != "from-env") {
-        c.fail("DBG_MARKER 取到意外值: " + marker);
-    }
+    assert(marker == "from-file" || marker == "from-env", "DBG_MARKER 取到预期值");
     again.free();
     fs.remove(".env.test");
 
     // ---- 文件不存在：可选配置，返回空表而不是错误 ----
-    let missing: Result<Vec<Entry>, String> = dot_env.load(".env.not-exists");
-    let none: Vec<Entry> = Vec.new();
-    match (missing) {
-        Result.Ok(value) => {
-            none = value;
-        }
+    let none: Vec<Entry> = match (dot_env.load(".env.not-exists")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
-            c.fail("文件不存在应返回 Ok: " + reason);
+            print("文件不存在应返回 Ok: {}\n", reason);
             return 1;
         }
-    }
-    c.expect_i32(none.len() as i32, 0, "文件不存在得到空表");
+    };
+    assert(none.len() == 0, "文件不存在得到空表");
     none.free();
 
     // ---- BOM：记事本存的 UTF-8 带 BOM，第一行 KEY 不能被脏字节弄挂 ----
@@ -108,64 +89,54 @@ fn main(): i32 {
     with_bom.append("BOM_KEY=bom\n");
     fs.write_text(".env.test", with_bom.to_string());
     with_bom.free();
-    let bom_loaded: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let bom_entries: Vec<Entry> = Vec.new();
-    match (bom_loaded) {
-        Result.Ok(value) => {
-            bom_entries = value;
-        }
+    let bom_entries: Vec<Entry> = match (dot_env.load(".env.test")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
-            c.fail("带 BOM 的样例不应报错: " + reason);
+            print("带 BOM 的样例不应报错: {}\n", reason);
             fs.remove(".env.test");
             return 1;
         }
-    }
-    c.expect_string(dot_env.lookup(&bom_entries, "BOM_KEY", ""), "bom", "BOM 被剥掉");
+    };
+    assert(dot_env.lookup(&bom_entries, "BOM_KEY", "") == "bom", "BOM 被剥掉");
     bom_entries.free();
     fs.remove(".env.test");
 
     // ---- 错误路径：格式错误返回带行号的 Err ----
     fs.write_text(".env.test", "GOOD=1\nBROKEN no equals\n");
     let no_equals: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    let first_message: String = "";
-    let first_failed: bool = false;
     match (no_equals) {
         Result.Ok(value) => {
-            first_failed = false;
+            assert(false, "缺 = 的行报错");
         }
         Result.Err(reason) => {
-            first_failed = true;
-            first_message = reason;
+            assert(reason.contains("line 2"), "错误消息带行号");
         }
     }
-    c.expect_true(first_failed, "缺 = 的行报错");
-    c.expect_true(first_message.contains("line 2"),
-                        "错误消息带行号");
     fs.remove(".env.test");
 
     fs.write_text(".env.test", "1BAD=x\n");
     let digit_key: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    c.expect_true(is_err(digit_key), "KEY 以数字开头报错");
+    assert(is_err(digit_key), "KEY 以数字开头报错");
     fs.remove(".env.test");
 
     fs.write_text(".env.test", "A B=x\n");
     let space_key: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    c.expect_true(is_err(space_key), "KEY 含空格报错");
+    assert(is_err(space_key), "KEY 含空格报错");
     fs.remove(".env.test");
 
     fs.write_text(".env.test", "QUOTED=\"no close\n");
     let unclosed: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    c.expect_true(is_err(unclosed), "双引号未闭合报错");
+    assert(is_err(unclosed), "双引号未闭合报错");
     fs.remove(".env.test");
 
     fs.write_text(".env.test", "QUOTED='no close\n");
     let unclosed_single: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    c.expect_true(is_err(unclosed_single), "单引号未闭合报错");
+    assert(is_err(unclosed_single), "单引号未闭合报错");
     fs.remove(".env.test");
 
     fs.write_text(".env.test", "QUOTED=\"tail \\\n");
     let dangling: Result<Vec<Entry>, String> = dot_env.load(".env.test");
-    c.expect_true(is_err(dangling), "引号内孤立反斜杠报错");
+    assert(is_err(dangling), "引号内孤立反斜杠报错");
     fs.remove(".env.test");
 
     print("done\n");

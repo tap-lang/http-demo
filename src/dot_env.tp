@@ -38,19 +38,14 @@ pub struct Entry {
 pub fn load(path: String): Result<Vec<Entry>, String> {
     let entries: Vec<Entry> = Vec.new();
     if (!fs.exists(path)) {
-        return Result<Vec<Entry>, String>.Ok(entries);
+        return Result.Ok(entries);
     }
-    let loaded: Result<String, String> = fs.read_text(path);
-    let text: String = "";
-    match (loaded) {
-        Result.Ok(value) => {
-            text = value;
-        }
+    let text: String = match (fs.read_text(path)) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
-            return Result<Vec<Entry>, String>.Err(
-                "dot_env: cannot read " + path + ": " + reason);
+            return Result.Err("dot_env: cannot read " + path + ": " + reason);
         }
-    }
+    };
 
     // Windows 记事本会给 UTF-8 文件加 BOM（EF BB BF），第一行的 KEY 会带上脏
     // 字节过不了 valid_key，这里剥掉。
@@ -65,22 +60,13 @@ pub fn load(path: String): Result<Vec<Entry>, String> {
     let index: uint = 0;
     while (index < lines.len()) {
         let line: String = lines.get(index).trim();
-        let parsed: Result<Entry, String> = parse_line(line, index as i64 + 1);
-        let entry: Entry = Entry { name: "", value: "" };
-        match (parsed) {
-            Result.Ok(value) => {
-                entry = value;
-            }
-            Result.Err(reason) => {
-                return Result<Vec<Entry>, String>.Err(reason);
-            }
-        }
+        let entry: Entry = parse_line(line, index + 1)?;
         if (entry.name.len() > 0) {
             entries.push(entry);
         }
         index = index + 1;
     }
-    return Result<Vec<Entry>, String>.Ok(entries);
+    return Result.Ok(entries);
 }
 
 // 三级查找：进程环境非空就用环境值，否则查 .env 的表，都没有给 fallback。
@@ -108,7 +94,7 @@ pub fn lookup(entries: &Vec<Entry>, name: String, fallback: String): String {
 // line 已经 trim 过（load 里做了），所以行首注释判断看第一个字节就够。
 fn parse_line(line: String, number: i64): Result<Entry, String> {
     if (line.len() == 0 || line.byte_at(0) == 35) {          // '#'
-        return Result<Entry, String>.Ok(Entry { name: "", value: "" });
+        return Result.Ok(Entry { name: "", value: "" });
     }
 
     // `export KEY=...`：剥掉前缀再按普通行走。前缀后必须紧跟空白（export_KEY
@@ -121,50 +107,41 @@ fn parse_line(line: String, number: i64): Result<Entry, String> {
     // KEY 和 VALUE 以第一个 '=' 分界：VALUE 里可以再有 '='（base64、URL 参数）。
     let eq: i64 = rest.find("=");
     if (eq < 0) {
-        return Result<Entry, String>.Err(fail(number, "expected KEY=VALUE"));
+        return Result.Err(fail(number, "expected KEY=VALUE"));
     }
-    let name: String = rest.slice(0, eq as uint).trim();
+    let name: String = rest.slice(0, eq).trim();
     if (!valid_key(name)) {
-        return Result<Entry, String>.Err(
+        return Result.Err(
             fail(number, "invalid key '" + name + "' (use [A-Za-z0-9_], not starting with a digit)"));
     }
-    let raw: String = rest.slice(eq as uint + 1, rest.len()).trim();
-    let value: Result<String, String> = parse_value(raw, number);
-    let final_value: String = "";
-    match (value) {
-        Result.Ok(inner) => {
-            final_value = inner;
-        }
-        Result.Err(reason) => {
-            return Result<Entry, String>.Err(reason);
-        }
-    }
-    return Result<Entry, String>.Ok(Entry { name: name, value: final_value });
+    let raw: String = rest.slice(eq + 1, rest.len()).trim();
+    let value: String = parse_value(raw, number)?;
+    return Result.Ok(Entry { name: name, value: value });
 }
 
 // 解析值的引号形式；裸值（含空值）原样返回。
 fn parse_value(raw: String, number: i64): Result<String, String> {
     if (raw.len() == 0) {
-        return Result<String, String>.Ok("");
+        return Result.Ok("");
     }
     let first: u8 = raw.byte_at(0);
     let last: uint = raw.len() - 1;
 
     if (first == 34) {                                       // '"'
         if (last == 0 || raw.byte_at(last) != 34) {
-            return Result<String, String>.Err(
+            return Result.Err(
                 fail(number, "double-quoted value has no closing quote"));
         }
         return unescape(raw.slice(1, last), number);
     }
     if (first == 39) {                                       // '\''
         if (last == 0 || raw.byte_at(last) != 39) {
-            return Result<String, String>.Err(
+            return Result.Err(
                 fail(number, "single-quoted value has no closing quote"));
         }
-        return Result<String, String>.Ok(raw.slice(1, last));
+        return Result.Ok(raw.slice(1, last));
     }
-    return Result<String, String>.Ok(raw);
+    return Result.Ok(raw);
 }
 
 // 双引号值的转义还原。认得 \n \t \r \" \\；其他转义原样保留（和 dotenv 的宽容
@@ -178,7 +155,7 @@ fn unescape(inner: String, number: i64): Result<String, String> {
         if (byte == 92) {                                    // '\\'
             if (index + 1 >= inner.len()) {
                 builder.free();
-                return Result<String, String>.Err(
+                return Result.Err(
                     fail(number, "dangling backslash in double-quoted value"));
             }
             let next: u8 = inner.byte_at(index + 1);
@@ -202,7 +179,7 @@ fn unescape(inner: String, number: i64): Result<String, String> {
     }
     let text: String = builder.to_string();
     builder.free();
-    return Result<String, String>.Ok(text);
+    return Result.Ok(text);
 }
 
 // KEY 只收 [A-Za-z0-9_]，且不能以数字开头。环境变量名的通用惯例；宽松一点没

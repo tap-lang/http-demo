@@ -9,8 +9,6 @@ import http.Response;
 import http.Header;
 import router;
 import router.Router;
-import lib;
-import lib.Case;
 
 // 处理函数：把取到的参数写回 body，方便断言「值确实传到了处理函数里」。
 fn greet(request: &Request, response: &mut Response) {
@@ -32,58 +30,55 @@ fn parse(raw: String): Request {
 }
 
 fn main(): i32 {
-    let c: Case = Case.new();
-
     // ---- 模式匹配 ----
     let params: Vec<Header> = Vec.new();
-    c.expect_true(router.match_path("/hello/:name", "/hello/tap", &mut params),
-                        "静态段 + 参数段");
-    c.expect_i32(params.len() as i32, 1, "提取到 1 个参数");
-    c.expect_string(params.get(0).name, "name", "参数名");
-    c.expect_string(params.get(0).value, "tap", "参数值");
+    assert(router.match_path("/hello/:name", "/hello/tap", &mut params),
+           "静态段 + 参数段");
+    assert(params.len() == 1, "提取到 1 个参数");
+    assert(params.get(0).name == "name", "参数名");
+    assert(params.get(0).value == "tap", "参数值");
     params.free();
 
     let multi: Vec<Header> = Vec.new();
-    c.expect_true(
-        router.match_path("/users/:id/posts/:post", "/users/7/posts/9", &mut multi),
-        "两个参数段");
-    c.expect_i32(multi.len() as i32, 2, "提取到 2 个参数");
-    c.expect_string(multi.get(0).value, "7", "第一个参数值");
-    c.expect_string(multi.get(1).value, "9", "第二个参数值");
+    assert(router.match_path("/users/:id/posts/:post", "/users/7/posts/9", &mut multi),
+           "两个参数段");
+    assert(multi.len() == 2, "提取到 2 个参数");
+    assert(multi.get(0).value == "7", "第一个参数值");
+    assert(multi.get(1).value == "9", "第二个参数值");
     multi.free();
 
     let none: Vec<Header> = Vec.new();
-    c.expect_true(!router.match_path("/hello/:name", "/hello", &mut none),
-                        "段数不同不匹配");
-    c.expect_true(!router.match_path("/a", "/b", &mut none), "静态段不同不匹配");
-    c.expect_true(!router.match_path("/a/b", "/a", &mut none), "路径更短不匹配");
-    c.expect_true(!router.match_path("/a/", "/a", &mut none),
-                        "尾斜杠是区别（/a/ 与 /a 段数不同）");
-    c.expect_true(router.match_path("/a/", "/a/", &mut none), "尾斜杠两边都有");
+    assert(!router.match_path("/hello/:name", "/hello", &mut none),
+           "段数不同不匹配");
+    assert(!router.match_path("/a", "/b", &mut none), "静态段不同不匹配");
+    assert(!router.match_path("/a/b", "/a", &mut none), "路径更短不匹配");
+    assert(!router.match_path("/a/", "/a", &mut none),
+           "尾斜杠是区别（/a/ 与 /a 段数不同）");
+    assert(router.match_path("/a/", "/a/", &mut none), "尾斜杠两边都有");
     none.free();
 
     // ---- 分派 ----
     let app: Router = Router.new();
     app.get("/hello/:name", &greet);
     app.post("/other", &other);
-    c.expect_i32(app.count() as i32, 2, "注册了 2 条路由");
+    assert(app.count() == 2, "注册了 2 条路由");
 
     let hit: Request = parse("GET /hello/tap HTTP/1.1\r\n\r\n");
     let ok: Response = Response.new(200);
     app.dispatch(&mut hit, &mut ok);
-    c.expect_i32(ok.status, 200, "命中路由的状态码");
-    c.expect_string(ok.body, "hello tap", "命中路由的 body");
+    assert(ok.status == 200, "命中路由的状态码");
+    assert(ok.body == "hello tap", "命中路由的 body");
 
     let wrong_method: Request = parse("POST /hello/tap HTTP/1.1\r\n\r\n");
     let not_allowed: Response = Response.new(200);
     app.dispatch(&mut wrong_method, &mut not_allowed);
-    c.expect_i32(not_allowed.status, 405, "方法不匹配 → 405");
-    c.expect_string(not_allowed.header("allow"), "GET", "405 带 Allow 头");
+    assert(not_allowed.status == 405, "方法不匹配 → 405");
+    assert(not_allowed.header("allow") == "GET", "405 带 Allow 头");
 
     let missing: Request = parse("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n");
     let not_found: Response = Response.new(200);
     app.dispatch(&mut missing, &mut not_found);
-    c.expect_i32(not_found.status, 404, "路径不匹配 → 404");
+    assert(not_found.status == 404, "路径不匹配 → 404");
 
     // ---- 静态目录挂载：prefix 下的 GET 交给 handler，剩余路径进 param("path") ----
     let files_app: Router = Router.new();
@@ -93,36 +88,36 @@ fn main(): i32 {
     let static_hit: Request = parse("GET /public/css/common.css HTTP/1.1\r\n\r\n");
     let static_ok: Response = Response.new(200);
     files_app.dispatch(&mut static_hit, &mut static_ok);
-    c.expect_i32(static_ok.status, 200, "静态挂载命中");
-    c.expect_string(static_ok.body, "file css/common.css", "剩余路径进 param(path)");
+    assert(static_ok.status == 200, "静态挂载命中");
+    assert(static_ok.body == "file css/common.css", "剩余路径进 param(path)");
 
     let static_root: Request = parse("GET /public HTTP/1.1\r\n\r\n");
     let static_root_ok: Response = Response.new(200);
     files_app.dispatch(&mut static_root, &mut static_root_ok);
-    c.expect_string(static_root_ok.body, "file ", "prefix 本身匹配，剩余为空串");
+    assert(static_root_ok.body == "file ", "prefix 本身匹配，剩余为空串");
 
     let static_post: Request = parse("POST /public/a.js HTTP/1.1\r\n\r\n");
     let static_post_resp: Response = Response.new(200);
     files_app.dispatch(&mut static_post, &mut static_post_resp);
-    c.expect_i32(static_post_resp.status, 405, "静态挂载只收 GET → 405");
-    c.expect_string(static_post_resp.header("allow"), "GET", "静态挂载 405 带 Allow: GET");
+    assert(static_post_resp.status == 405, "静态挂载只收 GET → 405");
+    assert(static_post_resp.header("allow") == "GET", "静态挂载 405 带 Allow: GET");
 
     let static_miss: Request = parse("GET /other/a.js HTTP/1.1\r\n\r\n");
     let static_miss_resp: Response = Response.new(200);
     files_app.dispatch(&mut static_miss, &mut static_miss_resp);
-    c.expect_i32(static_miss_resp.status, 404, "前缀不匹配 → 404");
+    assert(static_miss_resp.status == 404, "前缀不匹配 → 404");
 
     // "/publicity" 不能被 "/public" 前缀误伤（边界要按整段判断）
     let static_boundary: Request = parse("GET /publicity/a.js HTTP/1.1\r\n\r\n");
     let static_boundary_resp: Response = Response.new(200);
     files_app.dispatch(&mut static_boundary, &mut static_boundary_resp);
-    c.expect_i32(static_boundary_resp.status, 404, "前缀按整段匹配，/publicity 不命中");
+    assert(static_boundary_resp.status == 404, "前缀按整段匹配，/publicity 不命中");
 
     // 普通路由优先于静态挂载
     let static_normal: Request = parse("GET /health HTTP/1.1\r\n\r\n");
     let static_normal_resp: Response = Response.new(200);
     files_app.dispatch(&mut static_normal, &mut static_normal_resp);
-    c.expect_i32(static_normal_resp.status, 201, "普通路由优先于静态挂载");
+    assert(static_normal_resp.status == 201, "普通路由优先于静态挂载");
 
-    return c.finish();
+    return 0;
 }

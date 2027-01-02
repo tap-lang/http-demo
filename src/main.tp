@@ -1,4 +1,4 @@
-// http-demo：用 src/ 下四层（text / http / router / server）搭出来的小服务。
+// http-demo：用 src/ 下几层（http / router / server）搭出来的小服务。
 //
 // 运行：
 //     tap build && ./build/http-demo           # Windows: build\http-demo.exe
@@ -13,7 +13,7 @@
 //          -d '{"username":"alice","password":"secret123"}' http://127.0.0.1:8080/api/login
 //     curl -i http://127.0.0.1:8080/health
 //
-// 分层：text（字节工具）→ http（报文）→ router（路由）→ server（连接循环）；
+// 分层：http（报文）→ router（路由）→ server（连接循环）；
 // multipart 在 body 之上解析表单上传；dot_env 读 .env，db 连 MySQL，
 // auth 是登录注册 / 修改密码的处理函数，avatar 是头像上传。
 // 这个文件只负责「有哪些路由」和「每个路由干什么」。
@@ -38,21 +38,16 @@ import server;
 fn main(): i32 {
     // 本地配置：.env 不进版本控制，缺了就用默认值；进程环境变量优先于 .env。
     // 文件解析坏了直接退出 —— 配置错了比拿默认值悄悄跑起来更安全。
-    let cfg: Vec<Entry> = Vec.new();
-    let loaded: Result<Vec<Entry>, String> = dot_env.load(".env");
-    match (loaded) {
-        Result.Ok(value) => {
-            cfg = value;
-        }
+    let cfg: Vec<Entry> = match (dot_env.load(".env")) {
+        Result.Ok(value) => value,
         Result.Err(reason) => {
             print("dot_env: {}\n", reason);
             return 1;
         }
-    }
+    };
 
     // 保证 user / session 表存在；连不上 MySQL 直接退出 —— 登录注册全依赖它。
-    let schema: Result<i32, String> = db.ensure_schema();
-    match (schema) {
+    match (db.ensure_schema()) {
         Result.Ok(value) => {}
         Result.Err(reason) => {
             print("db: {}\n", reason);
@@ -61,8 +56,7 @@ fn main(): i32 {
     }
 
     // 头像存放目录 public/uploads/avatars；建不出来就没法上传，直接退出。
-    let storage: Result<i32, String> = avatar.ensure_storage();
-    match (storage) {
+    match (avatar.ensure_storage()) {
         Result.Ok(value) => {}
         Result.Err(reason) => {
             print("avatar: {}\n", reason);
@@ -92,12 +86,9 @@ fn main(): i32 {
     let port: u16 = 8080;
     let port_text: String = dot_env.lookup(&cfg, "PORT", "");
     if (port_text.len() > 0) {
-        let parsed: Result<i64, String> = parse.parse_i64(port_text);
-        if (!is_err(parsed)) {
-            let value: i64 = unwrap_or(parsed, 8080);
-            if (value > 0 && value < 65536) {
-                port = value as u16;
-            }
+        let value: i64 = unwrap_or(parse.parse_i64(port_text), 8080);
+        if (value > 0 && value < 65536) {
+            port = value;
         }
     }
 
@@ -129,8 +120,7 @@ fn serve_public(relative: String, response: &mut Response) {
         response.reply_plain(400, "bad path\n");
         return;
     }
-    let loaded: Result<String, String> = fs.read_text("public/" + relative);
-    match (loaded) {
+    match (fs.read_text("public/" + relative)) {
         Result.Ok(content) => {
             response.status = 200;
             response.body = content;
@@ -169,14 +159,14 @@ fn content_type_of(relative: String): String {
     let index: uint = 0;
     while (index < relative.len()) {
         if (relative.byte_at(index) == 46) {                       // '.'
-            dot = index as i64;
+            dot = index;
         }
         index = index + 1;
     }
     if (dot < 0) {
         return "application/octet-stream";
     }
-    let suffix: String = relative.slice(dot as uint + 1, relative.len());
+    let suffix: String = relative.slice(dot + 1, relative.len());
     let ext: String = suffix.to_lower_ascii();
     if (ext == "html" || ext == "htm") { return "text/html; charset=utf-8"; }
     if (ext == "css") { return "text/css; charset=utf-8"; }
@@ -211,13 +201,13 @@ fn hello(request: &Request, response: &mut Response) {
 
 // 同一个路径上的两种方法：GET 取数据，DELETE 删数据。
 fn show_user(request: &Request, response: &mut Response) {
-    let raw: String = request.param("id");
-    let parsed: Result<i64, String> = parse.parse_i64(raw);
-    if (is_err(parsed)) {
-        response.reply_json(400, "{\"error\":\"id must be a number\"}");
-        return;
-    }
-    let id: i64 = unwrap_or(parsed, 0);
+    let id: i64 = match (parse.parse_i64(request.param("id"))) {
+        Result.Ok(value) => value,
+        Result.Err(reason) => {
+            response.reply_json(400, "{\"error\":\"id must be a number\"}");
+            return;
+        }
+    };
     let builder: json.Builder = json.builder();
     builder.begin_object();
     builder.key("id"); builder.number_i64(id);
@@ -237,7 +227,7 @@ fn search(request: &Request, response: &mut Response) {
     let builder: json.Builder = json.builder();
     builder.begin_object();
     builder.key("query"); builder.string(query);
-    builder.key("length"); builder.number_i64(query.len() as i64);
+    builder.key("length"); builder.number_i64(query.len());
     builder.end_object();
     response.reply_json(200, builder.to_string());
 }
